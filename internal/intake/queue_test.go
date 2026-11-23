@@ -101,6 +101,43 @@ func TestEnqueueRunCanProceedWhenAttemptCloseFails(t *testing.T) {
 	assert.ErrorIs(t, queued.StatusCloseErr, f.attempt.closeErr)
 }
 
+// An omitted priority must stay low: the queue enum's zero value is high.
+func TestEnqueueRunPriority(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, priority string
+		want           queue.QueuePriority
+		invalid        bool
+	}{
+		{"omitted", "", queue.QueuePriorityLow, false},
+		{"low", "low", queue.QueuePriorityLow, false},
+		{"high", "high", queue.QueuePriorityHigh, false},
+		{"unknown", "urgent", queue.QueuePriorityLow, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newQueueFixture(t)
+			_, err := EnqueueRun(f.ctx, QueueRequest{
+				DAGRunRepository: f.dagRunRepository,
+				QueueStore:       f.queueStore,
+				DAG:              f.dag,
+				DAGRunID:         "priority-run",
+				Priority:         tc.priority,
+				LogBaseDir:       f.logDir,
+				ArtifactBaseDir:  f.artifactDir,
+			})
+			if tc.invalid {
+				require.ErrorContains(t, err, "use high or low")
+				assert.False(t, f.runStore.created, "invalid priority must not create an attempt")
+				assert.False(t, f.queueStore.enqueued)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, f.queueStore.priority)
+		})
+	}
+}
+
 func fixedQueueNow() time.Time {
 	return time.Date(2026, 5, 19, 1, 2, 3, 0, time.UTC)
 }
@@ -147,11 +184,13 @@ func newQueueFixture(t *testing.T) queueFixture {
 type queueRunStore struct {
 	testutil.DAGRunStoreStub
 	attempt    *queueAttempt
+	created    bool
 	removed    bool
 	removedRef ir.DAGRunRef
 }
 
 func (s *queueRunStore) CreateAttempt(context.Context, persis.DAGRunCreateAttemptRequest) (dagrun.Attempt, error) {
+	s.created = true
 	return s.attempt, nil
 }
 

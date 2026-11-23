@@ -1326,6 +1326,8 @@ paths:
                 queue:
                   type: string
                   description: "Override the DAG-level queue definition"
+                priority:
+                  $ref: "#/components/schemas/QueuePriority"
                 workerSelector:
                   allOf:
                     - $ref: "#/components/schemas/WorkerSelectorOverride"
@@ -2298,6 +2300,8 @@ paths:
                 queue:
                   type: string
                   description: "Override the queue to use for this DAG-run"
+                priority:
+                  $ref: "#/components/schemas/QueuePriority"
                 workerSelector:
                   allOf:
                     - $ref: "#/components/schemas/WorkerSelectorOverride"
@@ -11949,6 +11953,12 @@ components:
         type: string
 
   schemas:
+    QueuePriority:
+      x-go-type-skip-optional-pointer: true
+      type: string
+      enum: [high, low]
+      description: "Queue priority for this DAG-run. Omit to use low. Within one queue, high runs before low and each priority is first-in first-out; running work is not interrupted."
+
     Tags:
       type: array
       items:

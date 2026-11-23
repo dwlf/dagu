@@ -1880,6 +1880,7 @@ func (a *API) EnqueueDAGDAGRun(ctx context.Context, request api.EnqueueDAGDAGRun
 		noReuse:        valueOf(request.Body.NoReuse),
 		definitionID:   request.FileName,
 		workerSelector: workerSelector,
+		priority:       string(request.Body.Priority),
 	}); err != nil {
 		return nil, fmt.Errorf("error enqueuing dag-run: %w", err)
 	}
@@ -1914,6 +1915,9 @@ type enqueueRequest struct {
 	// workerSelector is the request's override, already applied to the DAG;
 	// it travels to the enqueue subprocess, which reloads the DAG from its file.
 	workerSelector map[string]string
+	// priority is the request's queue priority, already validated by the
+	// request decoder; empty leaves the enqueue default (low).
+	priority string
 }
 
 func (a *API) enqueueDAGRun(ctx context.Context, dag *ir.DAG, req enqueueRequest) error {
@@ -1966,6 +1970,7 @@ func (a *API) enqueueDAGRun(ctx context.Context, dag *ir.DAG, req enqueueRequest
 		DefinitionID:   req.definitionID,
 		NoReuse:        req.noReuse,
 		WorkerSelector: req.workerSelector,
+		Priority:       req.priority,
 	}
 	if dag.Queue != "" {
 		opts.Queue = dag.Queue

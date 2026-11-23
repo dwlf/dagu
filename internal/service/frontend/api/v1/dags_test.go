@@ -2314,3 +2314,69 @@ steps:
 	_ = server.Client().Post("/api/v1/dags/dup_enqueue_dag/enqueue", body).
 		ExpectStatus(http.StatusConflict).Send(t)
 }
+
+// Both enqueue endpoints forward priority through the enqueue subprocess:
+// the queue holds high first, then lows in FIFO order. Any supplied value
+// other than high or low is a 400 that leaves no run attempt or queue item.
+func TestEnqueuePriority(t *testing.T) {
+	for _, endpoint := range []string{"named", "inline"} {
+		t.Run(endpoint, func(t *testing.T) {
+			server := test.SetupServer(t)
+			name := "priority-" + endpoint
+			spec := "name: " + name + "\nsteps:\n  - run: echo priority\n"
+			path := "/api/v1/dag-runs/enqueue"
+			if endpoint == "named" {
+				server.Client().Post("/api/v1/dags", api.CreateNewDAGJSONRequestBody{
+					Name: name, Spec: &spec,
+				}).ExpectStatus(http.StatusCreated).Send(t)
+				path = "/api/v1/dags/" + name + "/enqueue"
+			}
+			for i, tc := range []struct {
+				name     string
+				priority any
+				supplied bool
+				status   int
+			}{
+				{"omitted", nil, false, http.StatusOK},
+				{"low", "low", true, http.StatusOK},
+				{"high", "high", true, http.StatusOK},
+				{"empty", "", true, http.StatusBadRequest},
+				{"null", nil, true, http.StatusBadRequest},
+				{"unknown", "urgent", true, http.StatusBadRequest},
+				{"number", 1, true, http.StatusBadRequest},
+				{"boolean", true, true, http.StatusBadRequest},
+				{"array", []string{"high"}, true, http.StatusBadRequest},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					runID := fmt.Sprintf("priority-%d", i)
+					body := map[string]any{"dagRunId": runID, "queue": name}
+					if endpoint == "inline" {
+						body["spec"] = spec
+					}
+					if tc.supplied {
+						body["priority"] = tc.priority
+					}
+					resp := server.Client().Post(path, body).Send(t)
+					require.Equal(t, tc.status, resp.Response.StatusCode(), resp.Body)
+					if tc.status != http.StatusBadRequest {
+						return
+					}
+					_, err := server.DAGRunRepository.FindAttempt(server.Context, ir.NewDAGRunRef(name, runID))
+					require.Error(t, err, "invalid priority must not persist a run")
+					items, err := server.QueueStore.List(server.Context, name)
+					require.NoError(t, err)
+					require.Len(t, items, 3, "invalid priority must not publish a queue item")
+				})
+			}
+			items, err := server.QueueStore.List(server.Context, name)
+			require.NoError(t, err)
+			var ids []string
+			for _, item := range items {
+				ref, err := item.Data()
+				require.NoError(t, err)
+				ids = append(ids, ref.ID)
+			}
+			require.Equal(t, []string{"priority-2", "priority-0", "priority-1"}, ids)
+		})
+	}
+}

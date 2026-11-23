@@ -80,6 +80,52 @@ func TestEnqueueLabelsFlowIntoHistory(t *testing.T) {
 	require.NotContains(t, result.Stdout(), plainRunID)
 }
 
+// TestEnqueuePriorityOrdersQueue proves --priority high runs ahead of older
+// low work, FIFO holds within each priority, and an omitted flag is low. Each
+// invocation reopens file-backed queue storage, so the order survives reloads.
+func TestEnqueuePriorityOrdersQueue(t *testing.T) {
+	t.Parallel()
+
+	dagu := harness.NewRunner(t)
+	env := sharedEnv(t)
+	for _, run := range []struct{ id, priority string }{
+		{"cli-prio-older-low", ""},
+		{"cli-prio-high-a", "high"},
+		{"cli-prio-high-b", "high"},
+		{"cli-prio-later-low", "low"},
+	} {
+		args := []string{"enqueue", "--run-id=" + run.id}
+		if run.priority != "" {
+			args = append(args, "--priority="+run.priority)
+		}
+		dagu.RunWithEnv(env, append(args, "simple.yaml")...).ExpectExitCode(0)
+	}
+
+	for _, id := range []string{"cli-prio-high-a", "cli-prio-high-b", "cli-prio-older-low", "cli-prio-later-low"} {
+		dagu.RunWithEnv(env, "dequeue", "simple").ExpectExitCode(0)
+		removed := dagu.RunWithEnv(env, "status", "--run-id="+id, "simple.yaml")
+		removed.ExpectNonZeroExitCode()
+		removed.ExpectStderrContains("dag-run ID not found")
+	}
+}
+
+// TestEnqueueRejectsInvalidPriority proves an empty or unknown --priority
+// fails with guidance before any run is persisted.
+func TestEnqueueRejectsInvalidPriority(t *testing.T) {
+	t.Parallel()
+
+	dagu := harness.NewRunner(t)
+	env := sharedEnv(t)
+	for _, priority := range []string{"", "urgent"} {
+		result := dagu.RunWithEnv(env, "enqueue", "--run-id=cli-prio-invalid", "--priority="+priority, "simple.yaml")
+		result.ExpectNonZeroExitCode()
+		result.ExpectStderrContains("use --priority high or --priority low")
+		missing := dagu.RunWithEnv(env, "status", "--run-id=cli-prio-invalid", "simple.yaml")
+		missing.ExpectNonZeroExitCode()
+		missing.ExpectStderrContains("dag-run ID not found")
+	}
+}
+
 // TestHistoryStatusFilterAndLimit proves --status filters by outcome and
 // --limit caps how many results are returned.
 func TestHistoryStatusFilterAndLimit(t *testing.T) {

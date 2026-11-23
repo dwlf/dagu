@@ -27,6 +27,7 @@ type runOptions struct {
 	parallelItem      string
 	scheduleTime      string
 	profileName       string
+	queuePriority     string
 	definitionID      string
 	step              string
 	includeDownstream bool

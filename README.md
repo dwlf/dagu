@@ -885,12 +885,21 @@ See the [distributed execution documentation](https://docs.dagu.sh/server-admin/
 | `dagu status <dag>` | Show DAG run status |
 | `dagu history <dag>` | Show execution history |
 | `dagu validate <dag>` | Validate DAG YAML |
-| `dagu enqueue <dag>` | Add DAG to the execution queue |
+| `dagu enqueue [--priority high\|low] <dag>` | Add DAG to the execution queue (default priority: low) |
 | `dagu dequeue <queue-name> [--dag-run=<dag>:<run-id>]` | Remove a DAG-run from the queue |
 | `dagu cleanup <dag>` | Clean up old run data |
 | `dagu version` | Show version |
 
 The table lists the most common commands. The binary ships 36 in total, including `exec`, `ls`, `ps`, `rm`, `prune-artifacts`, `sync`, `schema`, `example`, `config`, `profile`, `context`, `license`, `upgrade`, and `completion`; run `dagu --help` or see the [CLI reference](https://docs.dagu.sh/getting-started/cli) for all of them.
+
+An enqueue request can choose queue priority `high` or `low`: `dagu enqueue --priority high my-dag`
+(local or remote context), or `"priority": "high"` in the body of
+`POST /api/v1/dags/{fileName}/enqueue` or `POST /api/v1/dag-runs/enqueue`. Omitting it means `low`.
+The CLI rejects an empty or unknown value; the API returns 400 for any supplied value other than the
+strings `high` or `low` (empty, `null` or another JSON type), before a run or queue item is created.
+Within one queue, high-priority runs start before low-priority ones, first-in first-out within each
+priority. Priority does not interrupt running work, affect other queues, change queue capacity or age
+waiting runs, and runs that make no choice (retries, reschedules, seeded runs) stay low.
 
 ## Environment Variables
 

@@ -122,6 +122,12 @@ var (
 		usage:     "Override the DAG-level queue definition",
 	}
 
+	priorityFlag = commandLineFlag{
+		name:         "priority",
+		usage:        "Queue priority: high or low (high runs before low in the same queue)",
+		defaultValue: "low",
+	}
+
 	labelsFlag = commandLineFlag{
 		name:  "labels",
 		usage: "Additional labels (comma-separated key=value or key-only, e.g., workspace=foo,env=prod)",

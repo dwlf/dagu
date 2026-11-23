@@ -1,10 +1,10 @@
 # natty-fx patch
 
-This fork exists to carry four small patches against upstream dagu, for the
+This fork exists to carry five small patches against upstream dagu, for the
 single instance that serves `git land-approve` in `~/p/natty-fx`: the Cockpit
 column order and labels, closing the live-update stream in hidden tabs,
-showing each run's product in the runs table, and stopping a waiting run
-without running it.
+showing each run's product in the runs table, stopping a waiting run without
+running it, and letting an enqueue request choose high or low queue priority.
 Everything else tracks upstream unchanged.
 
 Upstream base: **v2.21.0**, exact commit
@@ -112,8 +112,80 @@ stop buttons and the OpenAPI description text are not carried. Regressions:
 (`conformance/spec031_human_task`).
 
 Drop it at the rebase onto v2.27.0 or later, which contains `0737943d4`.
-DAGU-dpl6 (enqueue priority) also targets patch 4; whichever lands second
-renumbers. Tracked as DAGU-6lws.
+Tracked as DAGU-6lws.
+
+## Patch 5: request-level enqueue priority
+
+Board lands queue behind each other first-in first-out, so an urgent fix
+waits behind routine work. The queue store already orders each queue high
+before low, then oldest first (`internal/persis/store/queue_item.go`), but
+every enqueue path hard-coded low and nothing exposed the choice.
+
+Contract:
+
+- `POST /api/v1/dags/{fileName}/enqueue` and `POST /api/v1/dag-runs/enqueue`
+  accept optional `"priority": "high" | "low"`. Omitted means low. Any other
+  supplied value (empty string, `null`, a number, boolean or array) is HTTP
+  400 before a run attempt or queue item exists.
+- `dagu enqueue --priority high|low`, local and remote contexts; default
+  `low`. An explicit empty or unknown value fails with
+  `use --priority high or --priority low` before anything is persisted. The
+  remote request sends the choice beside `queue`, `labels` and
+  `workerSelector`.
+- Every caller that makes no choice stays low: scheduler, webhook and
+  sub-DAG enqueues through `internal/intake`, enqueue retry
+  (`internal/queue/enqueue_retry.go`), reschedule, and seeded runs
+  (`internal/service/frontend/api/v1/seeded_run.go`).
+
+Ordering limits: priority only orders waiting items inside one queue. It
+does not interrupt running work, touch other queues, change capacity, age
+waiting runs, or let anyone reprioritize an item already queued. The queue
+format is unchanged.
+
+How it is carried: `api/v1/api.yaml` defines `QueuePriority` (enum, with
+`x-go-type-skip-optional-pointer` so omission stays distinguishable from a
+supplied `null`), regenerated into `api/v1/api.gen.go` and
+`ui/src/api/v1/schema.ts`. The hand-written `api/v1/queue_priority.go`
+`UnmarshalJSON` rejects invalid supplied values even though strict OpenAPI
+validation is off by default. The handlers pass the value through
+`launcher.EnqueueOptions.Priority` as `--priority` to the enqueue subprocess,
+which hands it to `intake.QueueRequest.Priority`. That field is a string on
+purpose: `queue.QueuePriorityHigh` is the enum's zero value, so a zero-valued
+enum field would turn every caller that omits it into high.
+
+Preservation checks — each fails if forwarding is removed or a default
+flips to high:
+
+```sh
+go test -p 2 ./internal/intake -run 'TestEnqueueRun'
+go test -p 2 ./internal/cmd -run 'TestEnqueueCommandPriority|TestRemoteEnqueuePriority'
+go test -p 2 ./internal/queue -run 'TestEnqueueRetry'
+go test -p 2 ./internal/service/frontend/api/v1 \
+  -run '^(TestEnqueuePriority|TestLaunchSeededDAGRunQueuesLow)$'
+DAGU_BIN=$PWD/.local/bin/dagu go test ./conformance/cli -run 'TestEnqueue.*Priority'
+```
+
+Written on `main` at the commit this patch lands on (v2.21.0 base) and verified there only; no later rebase is claimed to work.
+
+**Unresolved conflict for the next upgrade.** Upstream v2.27.0
+(`c6fc44dae`, "Mark backfill runs and keep the mark on retries") adds
+`queue.PriorityOf(status)`, which makes backfill runs low and *every other
+run high*. It replaces the hard-coded low at three sites, all of which this
+patch also touches or relies on:
+
+- `internal/intake/queue.go`: `intake.EnqueueRun`, where this patch reads
+  the request's priority;
+- `internal/queue/enqueue_retry.go:146`: enqueue retry, which here stays low;
+- `internal/service/frontend/api/v1/seeded_run.go:71`: seeded runs, which
+  here stay low.
+
+Upstream's default is therefore the reverse of this patch's "omitted means
+low". The rebase must decide how the explicit request choice and upstream's
+backfill rule combine at each of the three sites (and whether an omitted
+choice keeps meaning low here); a mechanical merge will either drop the
+request choice or make every ordinary run high. Not resolved and not
+verified by this patch. Drop the patch if upstream gains a request-level
+priority.
 
 ## Why patch 1 is a patch and not configuration
 

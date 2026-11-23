@@ -318,6 +318,10 @@ func remoteRunStart(ctx *Context, args []string) error {
 }
 
 func remoteRunEnqueue(ctx *Context, args []string) error {
+	priority, err := enqueuePriorityParam(ctx)
+	if err != nil {
+		return err
+	}
 	if err := validateRemoteStartLikeFlags(ctx); err != nil {
 		return err
 	}
@@ -354,6 +358,7 @@ func remoteRunEnqueue(ctx *Context, args []string) error {
 		DagRunId:       stringPtrOrNil(runID),
 		Params:         stringPtrOrNil(params),
 		Queue:          stringPtrOrNil(queueOverride),
+		Priority:       api.QueuePriority(priority),
 		Labels:         labels,
 		NoReuse:        &noReuse,
 		WorkerSelector: workerSelector,

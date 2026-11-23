@@ -4242,6 +4242,11 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * @description Queue priority for this DAG-run. Omit to use low. Within one queue, high runs before low and each priority is first-in first-out; running work is not interrupted.
+         * @enum {string}
+         */
+        QueuePriority: QueuePriority;
+        /**
          * @deprecated
          * @description Deprecated alias for Labels. Additional labels to apply to the DAG-run (format: key=value or key-only). Merged with labels defined in the DAG spec. Mutually exclusive with `labels`; the server returns HTTP 400 if both are set.
          */
@@ -9523,6 +9528,7 @@ export interface operations {
                     profile?: components["schemas"]["RuntimeProfileOverride"];
                     /** @description Override the DAG-level queue definition */
                     queue?: string;
+                    priority?: components["schemas"]["QueuePriority"];
                     workerSelector?: components["schemas"]["WorkerSelectorOverride"];
                     /**
                      * @description If true, prevent enqueuing if DAG is already running or queued (returns 409 conflict)
@@ -10586,6 +10592,7 @@ export interface operations {
                     dagRunId?: components["schemas"]["DAGRunId"] & unknown;
                     /** @description Override the queue to use for this DAG-run */
                     queue?: string;
+                    priority?: components["schemas"]["QueuePriority"];
                     workerSelector?: components["schemas"]["WorkerSelectorOverride"];
                     /**
                      * @description If true, prevent enqueuing if DAG is already running or queued (returns 409 conflict)
@@ -22196,6 +22203,10 @@ export enum PathsWikiGetParametersQuerySort {
 export enum PathsWikiGetParametersQueryOrder {
     asc = "asc",
     desc = "desc"
+}
+export enum QueuePriority {
+    high = "high",
+    low = "low"
 }
 export enum DAGRunActivityQueueBlockedReason {
     noMatchingWorker = "noMatchingWorker",

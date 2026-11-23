@@ -215,6 +215,9 @@ func (b *SubCmdBuilder) Enqueue(dag *ir.DAG, opts EnqueueOptions) CmdSpec {
 	if opts.Queue != "" {
 		args = append(args, "--queue", opts.Queue)
 	}
+	if opts.Priority != "" {
+		args = append(args, fmt.Sprintf("--priority=%s", opts.Priority))
+	}
 	if opts.TriggerType != "" {
 		args = append(args, fmt.Sprintf("--trigger-type=%s", opts.TriggerType))
 	}
@@ -376,6 +379,7 @@ type EnqueueOptions struct {
 	Quiet        bool   // Whether to run in quiet mode
 	DAGRunID     string // ID for the dag-run
 	Queue        string // Queue name to enqueue to
+	Priority     string // Queue priority, high or low; empty uses the enqueue default (low)
 	NameOverride string // Optional DAG name override
 	TriggerType  string // How this DAG run was initiated (scheduler, manual, webhook, subdag)
 	TriggerActor string // Attributable actor that initiated the DAG run

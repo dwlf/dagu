@@ -30,6 +30,10 @@ type QueueRequest struct {
 
 	QueueName string
 
+	// Priority is "high" or "low". Empty means low: the queue enum's zero
+	// value is high, so callers that make no choice must not pass it through.
+	Priority string
+
 	LogBaseDir      string
 	ArtifactBaseDir string
 
@@ -72,6 +76,10 @@ func EnqueueRun(ctx context.Context, req QueueRequest) (*QueuedRun, error) {
 	if err := req.validate(); err != nil {
 		return nil, err
 	}
+	priority, err := req.queuePriority()
+	if err != nil {
+		return nil, err
+	}
 
 	now := req.now()
 	dagRun := ir.NewDAGRunRef(req.DAG.Name, req.DAGRunID)
@@ -112,7 +120,7 @@ func EnqueueRun(ctx context.Context, req QueueRequest) (*QueuedRun, error) {
 		return nil, err
 	}
 
-	if err := req.QueueStore.Enqueue(ctx, queueName, queue.QueuePriorityLow, dagRun); err != nil {
+	if err := req.QueueStore.Enqueue(ctx, queueName, priority, dagRun); err != nil {
 		return nil, joinCloseAndEnqueue(
 			wrapCloseErr(writeResult.closeErr),
 			fmt.Errorf("failed to enqueue DAG run: %w", err),
@@ -145,6 +153,17 @@ func (r QueueRequest) validate() error {
 		return fmt.Errorf("dag-run ID is required")
 	}
 	return nil
+}
+
+func (r QueueRequest) queuePriority() (queue.QueuePriority, error) {
+	switch r.Priority {
+	case "", "low":
+		return queue.QueuePriorityLow, nil
+	case "high":
+		return queue.QueuePriorityHigh, nil
+	default:
+		return queue.QueuePriorityLow, fmt.Errorf("invalid queue priority %q: use high or low", r.Priority)
+	}
 }
 
 func (r QueueRequest) now() time.Time {

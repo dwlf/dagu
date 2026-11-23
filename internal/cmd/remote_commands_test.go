@@ -703,3 +703,61 @@ func TestRemoteClientPreservesExactLimitErrorResponseBody(t *testing.T) {
 	require.ErrorAs(t, err, &rerr)
 	assert.Equal(t, body, rerr.Message)
 }
+
+// The remote request carries priority beside queue, labels and workerSelector;
+// an omitted flag sends low, and an invalid one sends nothing.
+func TestRemoteEnqueuePriority(t *testing.T) {
+	for _, tc := range []struct {
+		name, flag, want string
+		set, invalid     bool
+	}{
+		{name: "omitted", want: "low"},
+		{name: "high", flag: "high", want: "high", set: true},
+		{name: "low", flag: "low", want: "low", set: true},
+		{name: "empty", set: true, invalid: true},
+		{name: "unknown", flag: "urgent", set: true, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet {
+					_, _ = w.Write([]byte(`{"dag":{"name":"etl"}}`))
+					return
+				}
+				posts.Add(1)
+				assert.Equal(t, "/dags/etl/enqueue", r.URL.Path)
+				var body map[string]any
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				assert.Equal(t, tc.want, body["priority"])
+				assert.Equal(t, "fast", body["queue"])
+				assert.Equal(t, []any{"team=qa"}, body["labels"])
+				assert.Equal(t, map[string]any{"zone": "b"}, body["workerSelector"])
+				_, _ = w.Write([]byte(`{"dagRunId":"run-1"}`))
+			}))
+			defer server.Close()
+
+			command := &cobra.Command{Use: "enqueue"}
+			initFlags(command, enqueueFlags...)
+			require.NoError(t, command.Flags().Set("queue", "fast"))
+			require.NoError(t, command.Flags().Set("labels", "team=qa"))
+			require.NoError(t, command.Flags().Set("worker-label", "zone=b"))
+			if tc.set {
+				require.NoError(t, command.Flags().Set("priority", tc.flag))
+			}
+			ctx := &Context{
+				Context: context.Background(),
+				Command: command,
+				Remote:  &remoteClient{baseURL: server.URL, client: server.Client()},
+			}
+			err := remoteRunEnqueue(ctx, []string{"etl"})
+			if tc.invalid {
+				require.ErrorContains(t, err, "use --priority high or --priority low")
+				require.Zero(t, posts.Load(), "invalid priority must not reach the server")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, int32(1), posts.Load())
+		})
+	}
+}

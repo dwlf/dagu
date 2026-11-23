@@ -95,6 +95,52 @@ steps:
 	}
 }
 
+// Queued order proves the flag reaches the store: high first, then FIFO lows.
+// Invalid values must fail before a run attempt is persisted.
+func TestEnqueueCommandPriority(t *testing.T) {
+	th := test.SetupCommand(t)
+	dag := th.DAG(t, "name: priority-cli\nqueue: priority-cli\nsteps:\n  - run: echo priority\n")
+	for _, tc := range []struct {
+		name    string
+		flags   []string
+		wantErr bool
+	}{
+		{"older-low", nil, false},
+		{"high", []string{"--priority=high"}, false},
+		{"later-low", []string{"--priority=low"}, false},
+		{"empty", []string{"--priority="}, true},
+		{"unknown", []string{"--priority=urgent"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"enqueue", "--run-id=" + tc.name}, tc.flags...)
+			args = append(args, dag.Location)
+			c := test.CmdTest{Name: tc.name, Args: args}
+			if !tc.wantErr {
+				c.ExpectedOut = []string{"Enqueued"}
+				th.RunCommand(t, cmd.Enqueue(), c)
+				return
+			}
+			err := th.RunCommandWithError(t, cmd.Enqueue(), c)
+			require.ErrorContains(t, err, "use --priority high or --priority low")
+			_, err = th.DAGRunRepository.FindAttempt(th.Context, ir.NewDAGRunRef(dag.Name, tc.name))
+			require.Error(t, err, "invalid priority must not persist a run")
+		})
+	}
+	items, err := th.QueueStore.List(th.Context, "priority-cli")
+	require.NoError(t, err)
+	var ids []string
+	for _, item := range items {
+		ref, err := item.Data()
+		require.NoError(t, err)
+		ids = append(ids, ref.ID)
+	}
+	require.Equal(t, []string{"high", "older-low", "later-low"}, ids)
+
+	flag := cmd.Enqueue().Flags().Lookup("priority")
+	require.NotNil(t, flag)
+	require.Equal(t, "low", flag.DefValue)
+}
+
 func TestEnqueueCommand_RequiresDAGDefinition(t *testing.T) {
 	t.Parallel()
 

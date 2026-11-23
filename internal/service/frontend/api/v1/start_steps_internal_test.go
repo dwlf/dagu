@@ -8,9 +8,13 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/ir"
+	"github.com/dagucloud/dagu/v2/internal/queue"
 	"github.com/dagucloud/dagu/v2/internal/spec"
+	runtestutil "github.com/dagucloud/dagu/v2/internal/testutil"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -53,6 +57,31 @@ func TestStartStepsDispatchesSeed(t *testing.T) {
 	require.Equal(t, "RESULT=from-source", raw)
 	require.Equal(t, ir.NodeNotStarted, status.Nodes[1].Status)
 	require.Equal(t, ir.NodeSkipped, status.Nodes[2].Status)
+}
+
+// A seeded run sent to its configured queue carries no priority choice, so it
+// must stay low; the queue enum's zero value is high.
+func TestLaunchSeededDAGRunQueuesLow(t *testing.T) {
+	ctx := context.Background()
+	api, dag := setupEditRetryAPI(t, t.TempDir(), editRetrySourceYAML())
+	api.config.Queues = config.Queues{
+		Enabled: true,
+		Config:  []config.QueueConfig{{Name: dag.ProcGroup(), MaxActiveRuns: 1}},
+	}
+	queueStore := &runtestutil.MockQueueStore{}
+	queueStore.On("Enqueue", mock.Anything, dag.ProcGroup(), queue.QueuePriorityLow,
+		ir.NewDAGRunRef(dag.Name, "seeded-run")).Return(nil).Once()
+	api.queueStore = queueStore
+
+	queued, err := api.launchSeededDAGRun(ctx, seededRun{
+		dag:         dag,
+		dagRunID:    "seeded-run",
+		triggerType: ir.TriggerTypeRetry,
+		enqueue:     true,
+	})
+	require.NoError(t, err)
+	require.True(t, queued)
+	queueStore.AssertExpectations(t)
 }
 
 // Supplied outputs are seeded onto the skipped step, replacing the value the

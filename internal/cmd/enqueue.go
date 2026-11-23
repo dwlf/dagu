@@ -29,21 +29,34 @@ Quote individual stdin values to preserve spaces; "" supplies an empty value.
 Empty or whitespace-only stdin uses DAG defaults.
 Without --params-stdin, stdin is left unread.
 
+--priority is high or low (default low). Within one queue, high-priority runs
+start before low-priority ones, first-in first-out within each priority;
+running work is not interrupted.
+
 Examples:
 	echo '"hello world"' | dagu enqueue --params-stdin my_dag
 	dagu enqueue --run-id=run_id my_dag -- P1=foo P2=bar
 	dagu enqueue --name my_custom_name my_dag.yaml -- P1=foo P2=bar
+	dagu enqueue --priority high my_dag
 `,
 			Args: cobra.MinimumNArgs(1),
 		}, enqueueFlags, runEnqueue,
 	)
 }
 
-var enqueueFlags = []commandLineFlag{paramsFlag, paramsStdinFlag, nameFlag, dagRunIDFlag, queueFlag, workerLabelFlag, labelsFlag, tagsFlag, defaultWorkingDirFlag, profileFlag, triggerTypeFlag, triggerActorFlag, scheduleTimeFlag, noReuseFlag}
+var enqueueFlags = []commandLineFlag{
+	paramsFlag, paramsStdinFlag, nameFlag, dagRunIDFlag, queueFlag, priorityFlag,
+	workerLabelFlag, labelsFlag, tagsFlag, defaultWorkingDirFlag, profileFlag,
+	triggerTypeFlag, triggerActorFlag, scheduleTimeFlag, noReuseFlag,
+}
 
 func runEnqueue(ctx *Context, args []string) error {
 	if ctx.IsRemote() {
 		return remoteRunEnqueue(ctx, args)
+	}
+	priority, err := enqueuePriorityParam(ctx)
+	if err != nil {
+		return err
 	}
 	runID, err := ctx.StringParam("run-id")
 	if err != nil {
@@ -103,13 +116,27 @@ func runEnqueue(ctx *Context, args []string) error {
 	}
 
 	return enqueueDAGRun(ctx, dag, runID, runOptions{
-		triggerType:  triggerType,
-		triggerActor: triggerActor,
-		scheduleTime: scheduleTime,
-		profileName:  profileName,
-		definitionID: dagDefinitionIDFromEnv(),
-		noReuse:      noReuse,
+		triggerType:   triggerType,
+		triggerActor:  triggerActor,
+		scheduleTime:  scheduleTime,
+		profileName:   profileName,
+		queuePriority: priority,
+		definitionID:  dagDefinitionIDFromEnv(),
+		noReuse:       noReuse,
 	})
+}
+
+// enqueuePriorityParam returns the --priority value, which defaults to low.
+// An explicit empty or unknown value is an error rather than a silent low.
+func enqueuePriorityParam(ctx *Context) (string, error) {
+	priority, err := ctx.StringParam("priority")
+	if err != nil {
+		return "", fmt.Errorf("failed to read queue priority: %w", err)
+	}
+	if priority != "high" && priority != "low" {
+		return "", fmt.Errorf("invalid queue priority %q: use --priority high or --priority low", priority)
+	}
+	return priority, nil
 }
 
 // enqueueDAGRun enqueues a dag-run to the queue.
@@ -133,6 +160,7 @@ func enqueueDAGRun(ctx *Context, dag *ir.DAG, dagRunID string, opts runOptions) 
 		QueueStore:              ctx.Persistence.QueueStore,
 		DAG:                     dag,
 		DAGRunID:                dagRunID,
+		Priority:                opts.queuePriority,
 		LogBaseDir:              ctx.Config.Paths.LogDir,
 		ArtifactBaseDir:         ctx.Config.Paths.ArtifactDir,
 		TriggerType:             opts.triggerType,
