@@ -1,9 +1,10 @@
 # natty-fx patch
 
-This fork exists to carry three small patches against upstream dagu, for the
+This fork exists to carry four small patches against upstream dagu, for the
 single instance that serves `git land-approve` in `~/p/natty-fx`: the Cockpit
-column order and labels, closing the live-update stream in hidden tabs, and
-showing each run's product in the runs table.
+column order and labels, closing the live-update stream in hidden tabs,
+showing each run's product in the runs table, and stopping a waiting run
+without running it.
 Everything else tracks upstream unchanged.
 
 Upstream base: **v2.21.0**, exact commit
@@ -77,6 +78,42 @@ whenever a listed run has either. No API or backend change.
 
 It is local to this workflow's labels. Drop it if upstream renders run
 labels in the table. Tracked as DAGU-xz79.
+
+## Patch 4: stop a waiting run without running it
+
+A backend carry of upstream `0737943d4` ("Stop waiting DAG runs without
+running them", #3939, first released in v2.27.0). A run waiting on a
+`human.task` has no process, so on v2.21.0 `dagu stop --run-id` only wrote
+`CANCEL_REQUESTED`, which nothing reads, and reported success; the run stayed
+waiting, and a later completion still ran the steps after the task. The HTTP
+stop answered `not_running`. A withdrawn `git land-approve` request therefore
+stayed approvable.
+
+Now both stop paths end a waiting root run `aborted` through a compare-and-swap
+on its latest attempt: its waiting steps become `aborted`, no later step runs,
+and completion or push-back is refused because the run is no longer waiting.
+Nothing is recorded as completed and the attempt history is kept. Stopping a
+waiting sub-run is refused (400); a run that leaves its checkpoint mid-stop
+returns 409 unchanged. An explicit `dagu retry` still reopens the tasks, as
+upstream specifies.
+
+Files: `internal/dagrun/waiting_abort.go`,
+`internal/persis/dagrun_repository_abort.go`, `internal/runtime/manager.go`,
+`internal/service/frontend/api/v1/dagruns.go`, `internal/cmd/stop.go` and
+`specs/031-human-task.md`, with upstream's regression tests plus one of the
+fork's own, `TestTerminateDAGRunAuditsWaitingStop`, which checks the stop's
+`dag_terminate` audit entry (`terminate_mode: waiting_stop`) and that no task
+completion is recorded. Audit entries need a license with the audit feature,
+so an unlicensed instance stops the run without writing one. Upstream's UI
+stop buttons and the OpenAPI description text are not carried. Regressions:
+`TestAbortWaitingRun*` (`internal/persis`), `TestTerminateDAGRun*Waiting*`
+(`internal/service/frontend/api/v1`), `TestManager/Stop*Waiting*`
+(`internal/runtime`) and conformance `TestStopEndsWaitingRunAborted`
+(`conformance/spec031_human_task`).
+
+Drop it at the rebase onto v2.27.0 or later, which contains `0737943d4`.
+DAGU-dpl6 (enqueue priority) also targets patch 4; whichever lands second
+renumbers. Tracked as DAGU-6lws.
 
 ## Why patch 1 is a patch and not configuration
 
