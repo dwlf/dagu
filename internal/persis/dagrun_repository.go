@@ -125,6 +125,7 @@ func (r *DAGRunRepository) ListStatusesPage(ctx context.Context, options DAGRunL
 
 func (r *DAGRunRepository) statusQuery(options DAGRunListOptions) DAGRunStatusQuery {
 	query := DAGRunStatusQuery{
+		RequireCoverage: options.RequireCoverage,
 		DAGRunID:        options.DAGRunID,
 		Name:            options.Name,
 		ExactName:       options.ExactName,

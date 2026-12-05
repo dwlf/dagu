@@ -83,7 +83,7 @@ func (store *Store) listStatusesOrdered(
 	}
 
 	iterOpts := statusIterOptions{seek: cursorKey.Timestamp, hasSeek: opts.Cursor != ""}
-	if limit > 0 {
+	if limit > 0 && !opts.RequireCoverage {
 		iterOpts.pageTarget = target
 	}
 	iterators, err := store.newStatusIterators(ctx, opts, iterOpts)
@@ -305,7 +305,7 @@ func (it *dagRunStatusIterator) Next(ctx context.Context) (*dagRunListItem, erro
 		it.dayIndex++
 		entries, err := os.ReadDir(dayPath)
 		if err != nil {
-			if os.IsNotExist(err) {
+			if os.IsNotExist(err) && !it.opts.RequireCoverage {
 				continue
 			}
 			return nil, fmt.Errorf("read day directory %s: %w", dayPath, err)
@@ -342,6 +342,9 @@ func (it *dagRunStatusIterator) readsLazily(runs int) bool {
 // loadDay reads a whole day and returns its matching runs created before
 // before, or all of them when before is zero, newest first.
 func (it *dagRunStatusIterator) loadDay(ctx context.Context, dayPath string, entries []os.DirEntry, before time.Time) ([]dagRunListItem, error) {
+	if it.opts.RequireCoverage {
+		return it.loadCoveredDay(ctx, dayPath, entries, before)
+	}
 	runs, err := loadDayRuns(ctx, dayPath, entries, it.statusesFilter, it.hasStatusFilter)
 	if err != nil {
 		return nil, err

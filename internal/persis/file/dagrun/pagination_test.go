@@ -335,3 +335,64 @@ func TestNextRunGroup(t *testing.T) {
 		{},
 	}, groups)
 }
+
+func TestIncompleteStatusCoverage(t *testing.T) {
+	seed := &oracleSeed{th: setupTestRepository(t)}
+	seed.write(t, seededRun{name: "coverage", id: "broken", created: time.Now().UTC().Add(-time.Minute), status: ir.Running}, false)
+	root := seed.th.Backend.dataRoot("coverage")
+	paths, err := filepath.Glob(filepath.Join(root.dagRunsDir, "*", "*", "*", "dag-run_*", AttemptDirPrefix+"*", JSONLStatusFile))
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	require.NoError(t, os.WriteFile(paths[0], []byte("not-json\n"), 0600))
+	page, err := seed.th.Backend.QueryStatuses(t.Context(), persis.DAGRunStatusQuery{ExactName: "coverage", RequireCoverage: true})
+	require.Error(t, err, "unreadable status was omitted from page: %+v", page)
+}
+
+func TestCoveredExactActiveRuns(t *testing.T) {
+	seed := &oracleSeed{th: setupTestRepository(t)}
+	created := time.Now().UTC().Add(-time.Minute)
+	seed.write(t, seededRun{name: "coverage", id: "queued", created: created, status: ir.Queued}, false)
+	seed.write(t, seededRun{name: "coverage", id: "running", created: created, status: ir.Running}, false)
+	seed.write(t, seededRun{name: "coverage", id: "finished", created: created, status: ir.Succeeded}, false)
+	seed.write(t, seededRun{name: "coverage-other", id: "other", created: created, status: ir.Running}, false)
+	query := persis.DAGRunStatusQuery{ExactName: "coverage", Statuses: []ir.Status{ir.Queued, ir.Running}, RequireCoverage: true, Limit: 1}
+	var ids []string
+	for {
+		page, err := seed.th.Backend.QueryStatuses(t.Context(), query)
+		require.NoError(t, err)
+		for _, status := range page.Items {
+			ids = append(ids, status.DAGRunID)
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		query.Cursor = page.NextCursor
+	}
+	require.ElementsMatch(t, []string{"queued", "running"}, ids)
+	seed.update(t, "coverage", "queued", ir.Running)
+	query.Cursor = ""
+	page, err := seed.th.Backend.QueryStatuses(t.Context(), query)
+	require.NoError(t, err)
+	require.NotEmpty(t, page.Items)
+	query.ExactName = "genuinely-empty"
+	query.Cursor = ""
+	page, err = seed.th.Backend.QueryStatuses(t.Context(), query)
+	require.NoError(t, err)
+	require.Empty(t, page.Items)
+}
+
+func TestCoveredStatusRejectsCorruptLatestRecord(t *testing.T) {
+	seed := &oracleSeed{th: setupTestRepository(t)}
+	seed.write(t, seededRun{name: "coverage", id: "run", created: time.Now().Add(-time.Minute), status: ir.Queued}, false)
+	root := seed.th.Backend.dataRoot("coverage")
+	paths, err := filepath.Glob(filepath.Join(root.dagRunsDir, "*", "*", "*", "dag-run_*", AttemptDirPrefix+"*", JSONLStatusFile))
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	file, err := os.OpenFile(paths[0], os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = file.WriteString("not-json\n")
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	page, err := seed.th.Backend.QueryStatuses(t.Context(), persis.DAGRunStatusQuery{ExactName: "coverage", RequireCoverage: true})
+	require.Error(t, err, "stale earlier status was returned: %+v", page)
+}

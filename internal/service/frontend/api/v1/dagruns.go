@@ -748,6 +748,7 @@ func (a *API) ListDAGRunsByName(ctx context.Context, request api.ListDAGRunsByNa
 		return nil, err
 	}
 	opts.query.WorkspaceFilter = workspaceFilter
+	opts.query.RequireCoverage = request.Params.RequireCoverage != nil && *request.Params.RequireCoverage
 	var dagRunID string
 	if request.Params.DagRunId != nil {
 		dagRunID = *request.Params.DagRunId
@@ -768,10 +769,21 @@ func (a *API) ListDAGRunsByName(ctx context.Context, request api.ListDAGRunsByNa
 				Body:       dagRunReadTimeoutResponse("dag-run list request timed out"),
 			}, nil
 		}
+		if opts.query.RequireCoverage {
+			return api.ListDAGRunsByNamedefaultJSONResponse{
+				StatusCode: http.StatusServiceUnavailable,
+				Body:       api.Error{Code: api.ErrorCodeInternalError, Message: "run coverage incomplete"},
+			}, nil
+		}
 		return nil, fmt.Errorf("error listing dag-runs: %w", err)
 	}
 
-	return api.ListDAGRunsByName200JSONResponse(toDAGRunsPageResponse(page)), nil
+	response := toDAGRunsPageResponse(page)
+	if opts.query.RequireCoverage {
+		complete := true
+		response.CoverageComplete = &complete
+	}
+	return api.ListDAGRunsByName200JSONResponse(response), nil
 }
 
 type dagRunListOptions struct {

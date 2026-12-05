@@ -41,6 +41,7 @@ type DAGRunStore interface {
 // DAGRunStatusQuery contains normalized backend filters for listing runs.
 // Limit is zero for an unbounded query and positive otherwise.
 type DAGRunStatusQuery struct {
+	RequireCoverage bool
 	DAGRunID        string
 	Name            string
 	ExactName       string
@@ -163,6 +164,7 @@ type DAGRunLatestAttemptOptions struct {
 
 // DAGRunListOptions configures status listing.
 type DAGRunListOptions struct {
+	RequireCoverage bool
 	DAGRunID        string
 	Name            string
 	ExactName       string

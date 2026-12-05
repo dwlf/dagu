@@ -1172,3 +1172,14 @@ Contributions of all kinds are welcome. See the [Contribution Guide](./CONTRIBUT
 ## License
 
 GNU GPLv3: See [LICENSE](./LICENSE). See [LICENSING.md](./LICENSING.md) for embedded API and commercial embedding notes.
+
+### Exact workflow run inventory
+
+`GET /api/v1/dag-runs/{name}?requireCoverage=true&status=5&status=1`
+requests both active statuses in one observation. A successful page includes
+`coverageComplete: true`; an unreadable candidate returns HTTP 503 with code
+`internal_error` and no path or run contents. Continue with `nextCursor` and
+repeat the opt-in and filters on every page. Treat a missing acknowledgment,
+any failed page, or a remaining cursor as incomplete inventory. Coverage is
+limited to each page's observation; pages do not form a snapshot across requests.
+Existing clients that omit the opt-in keep their prior behavior.

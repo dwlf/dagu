@@ -2359,6 +2359,18 @@ paths:
       tags:
         - "dag-runs"
       parameters:
+        - name: requireCoverage
+          in: query
+          required: false
+          description: |
+            Require coverage of the exact-name page. A successful response includes
+            coverageComplete=true; an unreadable candidate returns 503 with code
+            internal_error. Repeat this option and the filters on every cursor page.
+            A missing acknowledgment, failed page, or remaining nextCursor does not
+            establish a complete inventory. Coverage is a bounded observation, not
+            a snapshot across pages. For active runs use both status=5 and status=1.
+          schema:
+            type: boolean
         - $ref: "#/components/parameters/StatusList"
         - $ref: "#/components/parameters/DateTimeFrom"
         - $ref: "#/components/parameters/DateTimeTo"
@@ -2375,6 +2387,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DAGRunsPageResponse"
+        "503":
+          description: Coverage could not be established; no raw file details are returned.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "400":
           description: "Malformed cursor or invalid pagination parameters"
           content:
@@ -12043,6 +12061,9 @@ components:
       type: object
       description: "Forward-only paginated DAG-run list response"
       properties:
+        coverageComplete:
+          type: boolean
+          description: Present and true only when the exact-list coverage opt-in succeeds.
         dagRuns:
           type: array
           description: "List of DAG-runs with their status and metadata"

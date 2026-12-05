@@ -4311,6 +4311,8 @@ export interface components {
         };
         /** @description Forward-only paginated DAG-run list response */
         DAGRunsPageResponse: {
+            /** @description Present and true only when the exact-list coverage opt-in succeeds. */
+            coverageComplete?: boolean;
             /** @description List of DAG-runs with their status and metadata */
             dagRuns: components["schemas"]["DAGRunSummary"][];
             /** @description Opaque cursor for loading the next page of older DAG-runs */
@@ -10578,6 +10580,14 @@ export interface operations {
     listDAGRunsByName: {
         parameters: {
             query?: {
+                /** @description Require coverage of the exact-name page. A successful response includes
+                 *     coverageComplete=true; an unreadable candidate returns 503 with code
+                 *     internal_error. Repeat this option and the filters on every cursor page.
+                 *     A missing acknowledgment, failed page, or remaining nextCursor does not
+                 *     establish a complete inventory. Coverage is a bounded observation, not
+                 *     a snapshot across pages. For active runs use both status=5 and status=1.
+                 *      */
+                requireCoverage?: boolean;
                 /** @description status of the DAG-run. Repeat the parameter to match multiple statuses. */
                 status?: components["parameters"]["StatusList"];
                 /** @description start of the time range for filtering DAG-runs, as a Unix timestamp in seconds */
@@ -10615,6 +10625,15 @@ export interface operations {
             };
             /** @description Malformed cursor or invalid pagination parameters */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Coverage could not be established; no raw file details are returned. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
