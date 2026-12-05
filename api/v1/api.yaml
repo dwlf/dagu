@@ -2474,6 +2474,35 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /dag-runs/{name}/{dagRunId}/stored-snapshot:
+    get:
+      summary: "Read exact persisted run evidence without repair"
+      description: >-
+        Reads one exact stored root attempt without repair. Stored status is
+        evidence, not proof of current execution. At most 4096 directory
+        entries and 4 MiB of status history are inspected; at most 128 nodes
+        and 256 KiB are returned. The request deadline is 5 seconds.
+        Missing, corrupt, contradictory, changing or over-limit evidence
+        returns 503 with incomplete_evidence; timeout returns 504.
+      operationId: "getStoredRunSnapshot"
+      tags: ["dag-runs"]
+      parameters:
+        - $ref: "#/components/parameters/DAGName"
+        - $ref: "#/components/parameters/DAGRunConcreteId"
+      responses:
+        "200":
+          description: "Bounded persisted evidence"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StoredRunSnapshot"
+        default:
+          description: "Invalid, denied, incomplete, or unavailable evidence"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /dag-runs/{name}/{dagRunId}/spec:
     get:
       summary: "Retrieve DAG specification for a DAG-run"
@@ -5027,6 +5056,47 @@ paths:
                 $ref: "#/components/schemas/Error"
         default:
           description: "Generic error response"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /queues/{name}/membership:
+    get:
+      summary: "Read exact queue membership without repair"
+      description: >-
+        Checks one queue and concrete root run against committed records and
+        coherent stored queued status without rebuilding an index. Each of two
+        checks reads at most 256 queue entries and 2 MiB; run reads use the
+        stored-snapshot bounds. The deadline is 5 seconds. Missing or corrupt
+        index data can still support a positive item proof, but cannot prove
+        nonmembership. Incomplete or changing evidence returns 503 with
+        incomplete_evidence; timeout returns 504.
+      operationId: "getStoredQueueMembership"
+      tags: ["queues"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: {type: string}
+        - name: dagName
+          in: query
+          required: true
+          schema: {type: string}
+        - name: dagRunId
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/DAGRunCreateId"
+      responses:
+        "200":
+          description: "Exact membership evidence"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StoredQueueMembership"
+        default:
+          description: "Invalid, denied, incomplete, or unavailable evidence"
           content:
             application/json:
               schema:
@@ -12657,6 +12727,7 @@ components:
         - "conflict"
         - "human_task_resume_failed"
         - "payload_too_large"
+        - "incomplete_evidence"
 
     WebhookRequest:
       type: object
@@ -15181,6 +15252,64 @@ components:
         - finishedAt
         - artifactsAvailable
         - autoRetryCount
+
+    StoredRunSnapshot:
+      type: object
+      description: "Stored evidence, not a liveness assertion."
+      required: [name, dagRunId, attemptId, status, statusLabel, nodes]
+      properties:
+        name: {type: string}
+        dagRunId: {type: string}
+        attemptId: {type: string}
+        status: {type: integer}
+        statusLabel: {type: string}
+        workerId: {type: string}
+        startedAt: {type: string}
+        nodes:
+          type: array
+          maxItems: 128
+          description: "Stored node status, start time, and authorization-visible invocation graph fields."
+          items:
+            $ref: "#/components/schemas/StoredRunNode"
+    StoredRunNode:
+      type: object
+      additionalProperties: false
+      required: [status, step]
+      properties:
+        status: {type: integer}
+        startedAt: {type: string}
+        step:
+          $ref: "#/components/schemas/StoredRunStep"
+    StoredRunStep:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        depends:
+          type: array
+          items: {type: string}
+        commands:
+          type: array
+          items:
+            $ref: "#/components/schemas/CommandEntry"
+        outputs:
+          type: array
+          items:
+            $ref: "#/components/schemas/StepOutputDeclaration"
+        preconditions:
+          type: array
+          items:
+            $ref: "#/components/schemas/Condition"
+    StoredQueueMembership:
+      type: object
+      required: [queue, dagName, dagRunId, member]
+      properties:
+        queue: {type: string}
+        dagName: {type: string}
+        dagRunId: {type: string}
+        member: {type: boolean}
 
     DAGRunDetails:
       type: object

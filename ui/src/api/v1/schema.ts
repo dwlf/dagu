@@ -837,6 +837,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/dag-runs/{name}/{dagRunId}/stored-snapshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read exact persisted run evidence without repair
+         * @description Reads one exact stored root attempt without repair. Stored status is evidence, not proof of current execution. At most 4096 directory entries and 4 MiB of status history are inspected; at most 128 nodes and 256 KiB are returned. The request deadline is 5 seconds. Missing, corrupt, contradictory, changing or over-limit evidence returns 503 with incomplete_evidence; timeout returns 504.
+         */
+        get: operations["getStoredRunSnapshot"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/dag-runs/{name}/{dagRunId}/spec": {
         parameters: {
             query?: never;
@@ -1957,6 +1977,26 @@ export interface paths {
          * @description Returns queue metadata, running items, and queued counts for the specified queue.
          */
         get: operations["getQueue"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/queues/{name}/membership": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read exact queue membership without repair
+         * @description Checks one queue and concrete root run against committed records and coherent stored queued status without rebuilding an index. Each of two checks reads at most 256 queue entries and 2 MiB; run reads use the stored-snapshot bounds. The deadline is 5 seconds. Missing or corrupt index data can still support a positive item proof, but cannot prove nonmembership. Incomplete or changing evidence returns 503 with incomplete_evidence; timeout returns 504.
+         */
+        get: operations["getStoredQueueMembership"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6004,6 +6044,37 @@ export interface components {
              * @description Deprecated alias for labels. List of labels for categorizing and filtering DAG runs
              */
             tags?: string[];
+        };
+        /** @description Stored evidence, not a liveness assertion. */
+        StoredRunSnapshot: {
+            name: string;
+            dagRunId: string;
+            attemptId: string;
+            status: number;
+            statusLabel: string;
+            workerId?: string;
+            startedAt?: string;
+            /** @description Stored node status, start time, and authorization-visible invocation graph fields. */
+            nodes: components["schemas"]["StoredRunNode"][];
+        };
+        StoredRunNode: {
+            status: number;
+            startedAt?: string;
+            step: components["schemas"]["StoredRunStep"];
+        };
+        StoredRunStep: {
+            id?: string;
+            name: string;
+            depends?: string[];
+            commands?: components["schemas"]["CommandEntry"][];
+            outputs?: components["schemas"]["StepOutputDeclaration"][];
+            preconditions?: components["schemas"]["Condition"][];
+        };
+        StoredQueueMembership: {
+            queue: string;
+            dagName: string;
+            dagRunId: string;
+            member: boolean;
         };
         /** @description Detailed status of a DAG-run including sub DAG-run nodes */
         DAGRunDetails: components["schemas"]["DAGRunSummary"] & {
@@ -10753,6 +10824,40 @@ export interface operations {
             };
         };
     };
+    getStoredRunSnapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description name of the DAG */
+                name: components["parameters"]["DAGName"];
+                /** @description ID of the DAG-run; must not be the special 'latest' alias */
+                dagRunId: components["parameters"]["DAGRunConcreteId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bounded persisted evidence */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredRunSnapshot"];
+                };
+            };
+            /** @description Invalid, denied, incomplete, or unavailable evidence */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     getDAGRunSpec: {
         parameters: {
             query?: {
@@ -14007,6 +14112,40 @@ export interface operations {
                 };
             };
             /** @description Generic error response */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getStoredQueueMembership: {
+        parameters: {
+            query: {
+                dagName: string;
+                dagRunId: components["schemas"]["DAGRunCreateId"];
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Exact membership evidence */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredQueueMembership"];
+                };
+            };
+            /** @description Invalid, denied, incomplete, or unavailable evidence */
             default: {
                 headers: {
                     [name: string]: unknown;
@@ -22092,7 +22231,8 @@ export enum ErrorCode {
     rate_limited = "rate_limited",
     conflict = "conflict",
     human_task_resume_failed = "human_task_resume_failed",
-    payload_too_large = "payload_too_large"
+    payload_too_large = "payload_too_large",
+    incomplete_evidence = "incomplete_evidence"
 }
 export enum WebhookAuthMode {
     token_only = "token_only",

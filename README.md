@@ -603,6 +603,29 @@ See the [Kubernetes](https://docs.dagu.sh/step-types/kubernetes) documentation f
 
 For more examples, see the [Examples documentation](https://docs.dagu.sh/writing-workflows/examples).
 
+## Read-only runtime evidence
+
+Authorized REST clients can read one exact root run's persisted evidence at
+`GET /api/v1/dag-runs/{name}/{dagRunId}/stored-snapshot` and check that run in
+one named queue at `GET /api/v1/queues/{name}/membership?dagName=...&dagRunId=...`.
+These local operations do not repair status or rebuild queue indexes. They do
+not accept `latest`, remote routing, or additional query parameters. A stored
+running status does not establish that a process is currently alive.
+
+The snapshot returns the recorded attempt identity, status, worker and start
+when present, and selected node status, start and invocation graph fields. Queue
+membership requires a committed matching item and coherent queued status; a
+missing or corrupt index cannot by itself prove absence. Missing, corrupt,
+changing, unsupported or over-limit evidence returns `503` with
+`incomplete_evidence`; a deadline returns `504`. Visibility checks use the
+existing workspace authorization and conceal inaccessible runs.
+
+Each request has a five-second deadline. A snapshot scans at most 4,096
+filesystem entries and 4 MiB of status history, and returns at most 128 nodes
+and 256 KiB. Each of the two queue observations scans at most 256 entries and
+2 MiB. These reads are observations over an interval, not an atomic view of
+run and queue state. Existing endpoints retain their behavior.
+
 ## MCP
 
 Dagu includes a built-in MCP server at `http://localhost:8080/mcp`. MCP clients can inspect workflows and run state, maintain Dagu's built-in Wiki pages, preview and apply DAG or Wiki page changes, and control runs through the same authenticated server boundary as the REST API.
