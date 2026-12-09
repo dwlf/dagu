@@ -228,6 +228,30 @@ export function useIsAdmin(): boolean {
   return user?.role === UserRole.admin;
 }
 
+/** Whether the user can test node connections, which takes the operator role. */
+export function useCanTestNodes(): boolean {
+  const { user } = useAuth();
+  const config = useConfig();
+  if (config.authMode !== 'builtin') return true;
+  return roleAtLeast(user?.role ?? null, UserRole.operator);
+}
+
+/** Whether the user can change inventories, which takes the developer role. */
+export function useCanEditInventories(): boolean {
+  const { user } = useAuth();
+  const config = useConfig();
+  if (config.authMode !== 'builtin') return true;
+  return roleAtLeast(user?.role ?? null, UserRole.developer);
+}
+
+/** Whether the user can trust node host keys, which takes the developer role. */
+export function useCanTrustNodeHostKeys(): boolean {
+  const { user } = useAuth();
+  const config = useConfig();
+  if (config.authMode !== 'builtin') return true;
+  return roleAtLeast(user?.role ?? null, UserRole.developer);
+}
+
 export function useCanWrite(): boolean {
   const { user } = useAuth();
   const config = useConfig();
@@ -239,6 +263,18 @@ export function useCanWrite(): boolean {
     effectiveWorkspaceRole(user, workspace),
     UserRole.developer
   );
+}
+
+/**
+ * Whether the user can change calendar files. A calendar serves DAGs in
+ * every workspace, so the user's global role decides.
+ */
+export function useCanWriteCalendars(): boolean {
+  const { user } = useAuth();
+  const config = useConfig();
+  if (!config.permissions.writeDags) return false;
+  if (config.authMode !== 'builtin') return true;
+  return roleAtLeast(user?.role ?? null, UserRole.developer);
 }
 
 export function useCanWriteForWorkspace(workspace?: string | null): boolean {
@@ -292,7 +328,8 @@ export function useCanExecute(): boolean {
   const config = useConfig();
   const appBarContext = useContext(AppBarContext);
   const workspace = workspaceRoleTarget(appBarContext.workspaceSelection);
-  if (config.authMode !== 'builtin') return config.permissions.runDags;
+  if (!config.permissions.runDags) return false;
+  if (config.authMode !== 'builtin') return true;
   if (!user) return false;
   return roleAtLeast(
     effectiveWorkspaceRole(user, workspace),
@@ -303,7 +340,8 @@ export function useCanExecute(): boolean {
 export function useCanExecuteForWorkspace(workspace?: string | null): boolean {
   const { user } = useAuth();
   const config = useConfig();
-  if (config.authMode !== 'builtin') return config.permissions.runDags;
+  if (!config.permissions.runDags) return false;
+  if (config.authMode !== 'builtin') return true;
   if (!user) return false;
   return roleAtLeast(
     effectiveWorkspaceRole(user, workspace ?? ''),
@@ -326,6 +364,25 @@ export function useCanManageWebhooks(): boolean {
   if (config.authMode !== 'builtin') return false;
   if (!user) return false;
   return roleAtLeast(user.role, UserRole.developer);
+}
+
+/**
+ * Reports whether this server delivers to local command channels. They run
+ * shell commands on the server, so they need DAGs to be writable and runnable.
+ */
+export function useCommandChannelsEnabled(): boolean {
+  const { permissions } = useConfig();
+  return permissions.writeDags && permissions.runDags;
+}
+
+/**
+ * Reports whether the current user may add, change, or test local command
+ * channels on this server.
+ */
+export function useCanManageCommandChannels(): boolean {
+  const isAdmin = useIsAdmin();
+  const enabled = useCommandChannelsEnabled();
+  return isAdmin && enabled;
 }
 
 /**

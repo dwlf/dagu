@@ -45,6 +45,20 @@ func TestParseTopicSharesActivityAcrossConnections(t *testing.T) {
 	assert.Equal(t, "dagrunactivity:hours=24&workspace=ops", parsed.Key)
 }
 
+// The change feed has one topic, with a fixed identifier that an older
+// server rejects for this topic alone.
+func TestParseTopicTakesOneRunChangesTopic(t *testing.T) {
+	parsed, err := ParseTopic("dagrunchanges:all")
+	require.NoError(t, err)
+	assert.Equal(t, TopicTypeDAGRunChanges, parsed.Type)
+	assert.Equal(t, "dagrunchanges:all", parsed.Key)
+
+	for _, bad := range []string{"dagrunchanges:", "dagrunchanges:window=86400"} {
+		_, err := ParseTopic(bad)
+		assert.Error(t, err, bad)
+	}
+}
+
 func TestParseTopicRejectsMalformedQuery(t *testing.T) {
 	_, err := ParseTopic("dagruns:%ZZ")
 	require.Error(t, err)
@@ -57,6 +71,24 @@ func TestParseTopicAcceptsSubDAGRunIdentifier(t *testing.T) {
 	assert.Equal(t, TopicTypeSubDAGRun, parsed.Type)
 	assert.Equal(t, "billing/run-1/sub-1", parsed.Identifier)
 	assert.Equal(t, "subdagrun:billing/run-1/sub-1", parsed.Key)
+}
+
+// A DAG history topic may also list the backfill runs, and takes no other
+// parameter.
+func TestParseTopicDAGHistoryWithBackfill(t *testing.T) {
+	parsed, err := ParseTopic("daghistory:etl.yaml?includeBackfill=true")
+	require.NoError(t, err)
+	assert.Equal(t, "daghistory:etl.yaml?includeBackfill=true", parsed.Key)
+
+	for _, topic := range []string{
+		"daghistory:etl.yaml?limit=5",
+		"daghistory:etl.yaml?includeBackfill=true&limit=5",
+		"daghistory:..%2Fetl.yaml?includeBackfill=true",
+		"dag:etl.yaml?includeBackfill=true",
+	} {
+		_, err := ParseTopic(topic)
+		require.Error(t, err, topic)
+	}
 }
 
 func TestParseTopicRejectsDAGTraversalIdentifiers(t *testing.T) {
@@ -982,6 +1014,38 @@ func TestMultiplexHandlerProxyStreamForwardsLastEventID(t *testing.T) {
 	assert.Equal(t, http.StatusOK, recorder.Code)
 }
 
+// A stream or topic mutation for a remote node that names the connection
+// attention topic is refused before anything reaches the node.
+func TestMultiplexHandlerRefusesLocalTopicsForRemoteNode(t *testing.T) {
+	var reached atomic.Int32
+	remoteServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reached.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer remoteServer.Close()
+	mux := NewMultiplexer(StreamConfig{}, nil)
+	t.Cleanup(mux.Shutdown)
+	handler := NewMultiplexHandler(mux, remotenode.NewResolver([]config.RemoteNode{
+		{Name: "remote1", APIBaseURL: remoteServer.URL},
+	}, nil))
+
+	stream := httptest.NewRecorder()
+	handler.HandleStream(stream, httptest.NewRequest(http.MethodGet,
+		"/api/v1/events/stream?remoteNode=remote1&topic=connectionattention%3Aall", nil))
+	mutate := func(body string) int {
+		recorder := httptest.NewRecorder()
+		handler.HandleTopicMutation(recorder, httptest.NewRequest(http.MethodPost,
+			"/api/v1/events/stream/topics?remoteNode=remote1", strings.NewReader(body)))
+		return recorder.Code
+	}
+
+	assert.Equal(t, http.StatusForbidden, stream.Code)
+	assert.Equal(t, http.StatusForbidden, mutate(`{"sessionID":"s1","add":["connectionattention:all"]}`))
+	// Trailing data would let the node read an add that this check skipped.
+	assert.Equal(t, http.StatusBadRequest, mutate(`{"sessionID":"s1","add":["connectionattention:all"]} {}`))
+	assert.Zero(t, reached.Load())
+}
+
 func TestMultiplexHandlerHandleStreamAllowsUnsupportedInitialTopics(t *testing.T) {
 	mux := NewMultiplexer(StreamConfig{HeartbeatInterval: time.Hour}, nil)
 	t.Cleanup(mux.Shutdown)
@@ -1269,4 +1333,30 @@ func TestMultiplexTopicMaxIntervalRefetchesWithoutWakes(t *testing.T) {
 
 	require.Eventually(t, func() bool { return fetches.Load() == 4 }, 2*maxInterval, 5*time.Millisecond,
 		"the maximum interval refetches without a wake")
+}
+
+// Topic fetches run on a background goroutine, where an unrecovered panic
+// would end the server process. A panicking fetch counts as a failed fetch,
+// and the topic keeps refreshing.
+func TestMultiplexTopicSurvivesFetchPanic(t *testing.T) {
+	mux := NewMultiplexer(StreamConfig{}, nil)
+	t.Cleanup(mux.Shutdown)
+
+	var fetches atomic.Int32
+	mux.RegisterFetcher(TopicTypeDAG, func(_ context.Context, identifier string) (any, error) {
+		if fetches.Add(1) == 1 {
+			panic("fetch failed")
+		}
+		return map[string]string{"id": identifier}, nil
+	})
+
+	result, err := mux.createSession(context.Background(), httptest.NewRecorder(), []string{"dag:test.yaml"}, 0)
+	require.NoError(t, err)
+	defer mux.removeSession(result.session)
+
+	// The failed fetch backs off for about a second before the retry.
+	require.Eventually(t, func() bool {
+		return result.session.popNext() != nil
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, int32(2), fetches.Load())
 }

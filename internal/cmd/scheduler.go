@@ -4,6 +4,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,14 +13,12 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/eventstore"
+	"github.com/dagucloud/dagu/v2/internal/inventory"
 	"github.com/dagucloud/dagu/v2/internal/license"
-	"github.com/dagucloud/dagu/v2/internal/persis"
-	"github.com/dagucloud/dagu/v2/internal/persis/file"
 	filedag "github.com/dagucloud/dagu/v2/internal/persis/file/dag"
 	"github.com/dagucloud/dagu/v2/internal/runtime"
 	"github.com/dagucloud/dagu/v2/internal/service/scheduler"
 	schedulerfile "github.com/dagucloud/dagu/v2/internal/service/scheduler/file"
-	"github.com/dagucloud/dagu/v2/internal/workspace"
 	"github.com/spf13/cobra"
 )
 
@@ -46,7 +45,7 @@ This process runs continuously in the foreground until terminated.
 	)
 }
 
-var schedulerFlags = []commandLineFlag{dagsFlag}
+var schedulerFlags = []commandLineFlag{dagsFlag, projectsDirFlag}
 
 func newScheduler(ctx *Context, deps scheduler.Dependencies) (*scheduler.Scheduler, error) {
 	if deps.DAGSettingsStore == nil {
@@ -66,8 +65,11 @@ func newScheduler(ctx *Context, deps scheduler.Dependencies) (*scheduler.Schedul
 		deps.EntryReader = filedag.NewFileEntryReader(
 			ctx.Config.Paths.DAGsDir, ctx.Persistence.DAGRepository,
 			ctx.Config.DAGDiscovery.Recursive, ctx.Config.Paths.BaseConfig,
-			workspace.BaseConfigDir(ctx.Config.Paths.DAGsDir),
-			filedag.WithChangeMarker(file.DAGChangeMarkerPath(ctx.Config), 0),
+			ctx.Config.WorkspaceBaseConfigDir(),
+			filedag.WithChangeMarker(ctx.settings.DAGChangeMarkerPath(), 0),
+			filedag.WatchCalendars(ctx.Config.Paths.CalendarsDir),
+			filedag.SkipDirectories(ctx.Config.DAGDiscovery.SkipDirs),
+			filedag.SkipRoots(ctx.Config.DiscoverySkipRoots()),
 		)
 	}
 	deps.DAGRepository = ctx.Persistence.DAGRepository
@@ -78,10 +80,18 @@ func newScheduler(ctx *Context, deps scheduler.Dependencies) (*scheduler.Schedul
 	deps.CoordinatorClient = coordinatorClient
 	deps.SchedulerStateStore = ctx.Persistence.SchedulerStateStore
 	deps.SchedulerPauseStore = ctx.Persistence.SchedulerPauseStore
+	deps.RestartBackoffStore = ctx.Persistence.RestartBackoffStore
+	deps.PeriodStore = ctx.Persistence.PeriodStore
+	deps.BackfillStore = ctx.Persistence.BackfillStore
+	deps.WatchStore = ctx.Persistence.WatchStateStore
 	deps.DAGRunLeaseStore = ctx.Persistence.DAGRunLeaseStore
 	deps.DispatchTaskStore = ctx.Persistence.DispatchTaskStore
 	deps.WorkerHeartbeatStore = ctx.Persistence.WorkerHeartbeatStore
 	deps.LicenseManager = ctx.LicenseManager
+	deps.LibraryDAGRunRepository, deps.LibraryProcRepository = ctx.projectStores.LibraryRuns()
+	if inventories := ctx.serviceInventoryStore(); inventories != nil {
+		deps.Nodes = inventory.NewProjectNodes(inventories, ctx.runtimeWorkerNodeStore())
+	}
 	addPublicWebhooks(ctx, &deps)
 	return scheduler.New(ctx.Config, deps)
 }
@@ -92,7 +102,7 @@ func addPublicWebhooks(ctx *Context, deps *scheduler.Dependencies) {
 	if ctx.Config.Server.Auth.Mode != config.AuthModeBuiltin {
 		return
 	}
-	webhooks, status, err := schedulerfile.NewPublicWebhookStores(ctx.Config, ctx.backend)
+	webhooks, status, err := schedulerfile.NewPublicWebhookStores(ctx.serverStores, ctx.settings)
 	if err != nil {
 		logger.Warn(ctx, "Public webhook URLs are disabled because the webhook store is unavailable", tag.Error(err))
 		return
@@ -118,7 +128,7 @@ func cloudCredentials(ctx *Context) func() (license.CloudCredentials, bool) {
 		logger.Warn(ctx, "Public webhook URLs are disabled because the license public key is unavailable", tag.Error(err))
 		return nil
 	}
-	activations := file.NewLicenseStore(ctx, ctx.backend.Collection(persis.CollectionLicense))
+	activations := ctx.serverStores.LicenseStore(ctx)
 	return license.StoredCloudCredentials(activations, pubKey, ctx.Config.License.CloudURL)
 }
 
@@ -129,7 +139,7 @@ func runScheduler(ctx *Context, _ []string) error {
 	if dagsDir, _ := ctx.Command.Flags().GetString("dags"); dagsDir != "" {
 		ctx.Config.Paths.DAGsDir = dagsDir
 	}
-	deps, err := schedulerfile.NewDependencies(ctx, ctx.Config, ctx.backend)
+	deps, err := schedulerfile.NewDependencies(ctx, ctx.Config, ctx.serverStores, ctx.settings)
 	if err != nil {
 		return err
 	}
@@ -139,8 +149,9 @@ func runScheduler(ctx *Context, _ []string) error {
 		tag.Dir(ctx.Config.Paths.DAGsDir),
 		slog.String("log-format", ctx.Config.Core.LogFormat),
 	)
+	warnTestNamedDAGs(ctx)
 
-	ctx.Context = ctx.withSignalPropagation(ctx.Context)
+	ctx.Context = ctx.withRunRegistry(ctx.Context)
 	schedulerCtx := ctx.WithEventSource(eventstore.SourceServiceScheduler)
 	startBrowserReaper(schedulerCtx, ctx.Config.Paths.DataDir, ctx.Persistence.DAGRunRepository)
 	scheduler, err := newScheduler(schedulerCtx, deps)
@@ -149,6 +160,10 @@ func runScheduler(ctx *Context, _ []string) error {
 	}
 
 	defer scheduler.Stop(schedulerCtx)
+
+	followCtx, stopFollowing := context.WithCancel(schedulerCtx)
+	defer stopFollowing()
+	ctx.followProjects(followCtx)
 
 	if err := scheduler.Start(schedulerCtx); err != nil {
 		return fmt.Errorf("failed to start scheduler in directory %s: %w",

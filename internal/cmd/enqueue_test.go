@@ -95,7 +95,8 @@ steps:
 	}
 }
 
-// Queued order proves the flag reaches the store: high first, then FIFO lows.
+// Queued order proves the flag reaches the store: an explicit low waits behind
+// high runs, including one that omits the flag and follows queue.PriorityOf.
 // Invalid values must fail before a run attempt is persisted.
 func TestEnqueueCommandPriority(t *testing.T) {
 	th := test.SetupCommand(t)
@@ -105,9 +106,10 @@ func TestEnqueueCommandPriority(t *testing.T) {
 		flags   []string
 		wantErr bool
 	}{
-		{"older-low", nil, false},
+		{"older-low", []string{"--priority=low"}, false},
 		{"high", []string{"--priority=high"}, false},
 		{"later-low", []string{"--priority=low"}, false},
+		{"omitted", nil, false},
 		{"empty", []string{"--priority="}, true},
 		{"unknown", []string{"--priority=urgent"}, true},
 	} {
@@ -134,11 +136,11 @@ func TestEnqueueCommandPriority(t *testing.T) {
 		require.NoError(t, err)
 		ids = append(ids, ref.ID)
 	}
-	require.Equal(t, []string{"high", "older-low", "later-low"}, ids)
+	require.Equal(t, []string{"high", "omitted", "older-low", "later-low"}, ids)
 
 	flag := cmd.Enqueue().Flags().Lookup("priority")
 	require.NotNil(t, flag)
-	require.Equal(t, "low", flag.DefValue)
+	require.Equal(t, "", flag.DefValue)
 }
 
 func TestEnqueueCommand_RequiresDAGDefinition(t *testing.T) {

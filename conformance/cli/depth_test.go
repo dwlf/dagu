@@ -81,7 +81,8 @@ func TestEnqueueLabelsFlowIntoHistory(t *testing.T) {
 }
 
 // TestEnqueuePriorityOrdersQueue proves --priority high runs ahead of older
-// low work, FIFO holds within each priority, and an omitted flag is low. Each
+// low work, FIFO holds within each priority, and an omitted flag follows the
+// default (high for a non-backfill run). Each
 // invocation reopens file-backed queue storage, so the order survives reloads.
 func TestEnqueuePriorityOrdersQueue(t *testing.T) {
 	t.Parallel()
@@ -89,9 +90,9 @@ func TestEnqueuePriorityOrdersQueue(t *testing.T) {
 	dagu := harness.NewRunner(t)
 	env := sharedEnv(t)
 	for _, run := range []struct{ id, priority string }{
-		{"cli-prio-older-low", ""},
+		{"cli-prio-older-low", "low"},
 		{"cli-prio-high-a", "high"},
-		{"cli-prio-high-b", "high"},
+		{"cli-prio-omitted", ""},
 		{"cli-prio-later-low", "low"},
 	} {
 		args := []string{"enqueue", "--run-id=" + run.id}
@@ -101,7 +102,7 @@ func TestEnqueuePriorityOrdersQueue(t *testing.T) {
 		dagu.RunWithEnv(env, append(args, "simple.yaml")...).ExpectExitCode(0)
 	}
 
-	for _, id := range []string{"cli-prio-high-a", "cli-prio-high-b", "cli-prio-older-low", "cli-prio-later-low"} {
+	for _, id := range []string{"cli-prio-high-a", "cli-prio-omitted", "cli-prio-older-low", "cli-prio-later-low"} {
 		dagu.RunWithEnv(env, "dequeue", "simple").ExpectExitCode(0)
 		removed := dagu.RunWithEnv(env, "status", "--run-id="+id, "simple.yaml")
 		removed.ExpectNonZeroExitCode()

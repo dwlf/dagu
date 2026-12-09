@@ -64,25 +64,24 @@ test('shows activation, benefits, and deactivation on desktop and mobile', async
     .getByRole('link', { name: 'Plan & features', exact: true })
     .filter({ hasText: /^(Community|Team plan)$/ });
   await expect(badge).toHaveText('Community');
-  const monitoringLink = sidebar.getByRole('link', {
-    name: 'External Monitoring',
-  });
-  await expect(monitoringLink).toHaveAttribute('href', '/license#monitoring');
-  await monitoringLink.click();
+  await sidebar.getByRole('link', { name: 'Settings' }).click();
+  await expect(page).toHaveURL(/\/settings$/);
   await expect(
-    page.getByRole('region', { name: 'Monitor this server for free' })
+    page.getByRole('region', { name: 'Connect to Dagu Cloud' })
   ).toBeInViewport();
   await badge.click();
   await expect(
     page.getByRole('heading', { name: 'Plan & features' })
   ).toBeVisible();
-  const trialURL = new URL(
-    (await page
-      .getByRole('link', { name: 'Start free trial' })
-      .getAttribute('href')) ?? ''
-  );
-  expect(trialURL.pathname).toBe('/signup');
-  expect(trialURL.searchParams.get('content')).toBe('plan-page');
+  // A Community server starts the trial by connecting with it chosen.
+  await expect(
+    page.getByRole('checkbox', {
+      name: /Also try paid features free for 14 days/,
+    })
+  ).not.toBeChecked();
+  await expect(
+    page.getByRole('link', { name: 'Start free trial' })
+  ).toHaveCount(0);
   await page.getByRole('button', { name: 'Use a license key' }).click();
   await page
     .getByLabel('License key', { exact: true })
@@ -150,13 +149,13 @@ test('shows activation, benefits, and deactivation on desktop and mobile', async
   ).toBeVisible();
   await expect(
     page.getByRole('link', { name: 'Start free trial' })
-  ).toBeVisible();
+  ).toHaveAttribute('href', '/settings?trial=1#monitoring');
   await expect(
     page.getByRole('link', { name: 'Activate a key' })
-  ).toHaveAttribute('href', '/license#activate');
+  ).toHaveAttribute('href', '/settings#activate');
 });
 
-test('connects a community server through Dagu Console', async ({
+test('connects a community server with the trial through Dagu Console', async ({
   page,
   context,
 }, testInfo) => {
@@ -178,12 +177,17 @@ test('connects a community server through Dagu Console', async ({
     const url = new URL(route.request().url());
     expect(url.searchParams.get('remoteNode')).toBe('local');
     if (url.pathname.endsWith('/license/monitoring')) {
-      if (route.request().method() === 'PUT') {
-        const { level } = route.request().postDataJSON();
-        // The server reports once the level allows it.
+      await route.fulfill({ json: monitoring });
+      return;
+    }
+    if (url.pathname.endsWith('/connect')) {
+      if (route.request().method() === 'POST') {
+        const { report } = route.request().postDataJSON();
+        // The server saves the level chosen when connecting, and reports
+        // once connected.
         monitoring = {
           ...monitoring,
-          level,
+          level: report,
           chosen: true,
           lastReportAt: new Date().toISOString(),
           lastReport: JSON.stringify({
@@ -195,10 +199,6 @@ test('connects a community server through Dagu Console', async ({
           }),
         };
       }
-      await route.fulfill({ json: monitoring });
-      return;
-    }
-    if (url.pathname.endsWith('/connect')) {
       await route.fulfill({
         json: approved
           ? { state: 'granted' }
@@ -216,13 +216,24 @@ test('connects a community server through Dagu Console', async ({
   await loginViaUI(page, stack.auth.adminUsername, stack.auth.adminPassword);
   await page.goto('/license');
 
+  const offer = page.getByRole('region', {
+    name: 'Connect to Dagu Cloud',
+  });
+  await offer
+    .getByRole('checkbox', { name: /Also try paid features free for 14 days/ })
+    .click();
+  await offer.screenshot({
+    path: testInfo.outputPath('monitoring-offer-trial.png'),
+  });
   const popup = page.waitForEvent('popup');
-  await page.getByRole('button', { name: 'Connect to Dagu Console' }).click();
-  await expect(await popup).toHaveURL(connectUrl);
+  await offer.getByRole('button', { name: 'Connect and start trial' }).click();
+  // The approval page offers the trial first.
+  await expect(await popup).toHaveURL(connectUrl + '&trial=1');
   await expect(page.getByText('ABCD1234')).toBeVisible();
 
   license = {
     ...team,
+    plan: 'trial',
     connectedVia: LicenseStatusResponseConnectedVia.console,
     serverName: 'build-01',
     workspace: 'acme',
@@ -232,22 +243,8 @@ test('connects a community server through Dagu Console', async ({
   };
   approved = true;
   await expect(page.getByText('Connected to acme.')).toBeVisible();
-
-  // A server just connected is offered failure emails.
-  const dialog = page.getByRole('dialog', {
-    name: 'Monitor this server from Dagu Console',
-  });
-  await expect(dialog).toBeVisible();
-  await expect(
-    dialog.getByRole('radio', { name: 'Health and run status (recommended)' })
-  ).toBeChecked();
-  await settled(page);
-  await page.screenshot({
-    path: testInfo.outputPath('monitoring-dialog.png'),
-    fullPage: true,
-  });
-  await dialog.getByRole('button', { name: 'Turn on' }).click();
-  await expect(dialog).toBeHidden();
+  // The level was chosen when connecting, so nothing asks again.
+  await expect(page.getByRole('dialog')).toHaveCount(0);
 
   const panel = page.getByRole('region', { name: 'Overview' });
   await expect(panel).toContainText('build-01');
@@ -322,10 +319,12 @@ test('starts monitoring when a server connects from the free offer', async ({
   await page.goto('/license#monitoring');
 
   const offer = page.getByRole('region', {
-    name: 'Monitor this server for free',
+    name: 'Connect to Dagu Cloud',
   });
   await expect(
-    offer.getByRole('radio', { name: 'Health and run status (recommended)' })
+    offer.getByRole('radio', {
+      name: 'Health and run status (recommended)',
+    })
   ).toBeChecked();
   await offer.screenshot({
     path: testInfo.outputPath('monitoring-offer-desktop.png'),
@@ -394,7 +393,9 @@ test('shows a license that needs attention in the sidebar and on the page', asyn
   });
 
   await sidebar.getByRole('button', { name: 'Collapse sidebar' }).click();
-  const icon = sidebar.locator('a[href="/license"]').filter({ hasText: /^$/ });
+  const icon = sidebar
+    .getByRole('link', { name: 'Plan & features', exact: true })
+    .filter({ hasText: /^$/ });
   await expect(icon).toHaveCount(1);
   await icon.focus();
   await expect(page.getByRole('tooltip')).toContainText(
@@ -423,9 +424,7 @@ test('gives non-admins status and administrator guidance', async ({ page }) => {
     page.getByRole('link', { name: 'Start free trial' })
   ).toHaveCount(0);
   const sidebar = page.getByTestId('app-sidebar');
-  await expect(
-    sidebar.getByRole('link', { name: 'External Monitoring' })
-  ).toHaveCount(0);
+  await expect(sidebar.getByRole('link', { name: 'Settings' })).toHaveCount(0);
   await sidebar.getByRole('button', { name: 'Plan & features' }).click();
   await expect(page.getByRole('menu')).toContainText('Community');
   await expect(page.getByRole('menu')).toContainText(guidance);

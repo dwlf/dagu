@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/cmn/dirlock"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
@@ -29,16 +31,22 @@ const (
 	eventCheckInterval = 5 * time.Second
 	maxFinishedRuns    = 500
 	// maxFinishedBytes bounds the encoded finished runs of one report. With
-	// at most maxActiveRuns runs in progress, about 250 KiB, the report
-	// stays under the 1 MiB that Dagu Console accepts.
+	// at most maxActiveRuns runs in progress, about 250 KiB, and their steps,
+	// at most maxActiveStepsBytes, the report stays under the 2 MiB that
+	// Dagu Console accepts.
 	maxFinishedBytes = 512 << 10
 	maxFailedSteps   = 50
-	// maxStepNameBytes is the longest failed step name Dagu Console keeps.
+	// maxStepNameBytes is the longest step name Dagu Console keeps.
 	maxStepNameBytes = 512
+	// maxRunErrors and maxErrorBytes bound the errors a finished run carries
+	// at the errors level, as Dagu Console keeps them.
+	maxRunErrors  = 5
+	maxErrorBytes = 2048
 	// maxNameBytes and maxIDBytes are the longest DAG name and run or
 	// attempt ID Dagu Console keeps; reports leave out a run with a longer
-	// one. With them, a finished run encodes to about 28 KiB at most, and
-	// about 160 KiB even if JSON escapes every byte: always inside a batch.
+	// one. With them and its steps, a finished run encodes to about 73 KiB
+	// at most, and about 277 KiB even if JSON escapes every byte: always
+	// inside a batch.
 	maxNameBytes = 512
 	maxIDBytes   = 256
 	// caughtUpSaveInterval is how often an idle reporter records that it has
@@ -56,6 +64,9 @@ const (
 	warnActive          = "Failed to list the DAG runs in progress; reports to Dagu Console leave them out until listing succeeds"
 	warnMarkStale       = "Failed to record that DAG-run events stopped being reported to Dagu Console"
 	warnClearStale      = "Failed to clear the record that DAG-run events stopped being reported to Dagu Console"
+	warnServices        = "Failed to read the service DAGs; reports to Dagu Console leave them out until reading succeeds"
+	// warnRunKeyOnServer names the setting, never the value.
+	warnRunKeyOnServer = "cloud.run_key (DAGU_CLOUD_RUN_KEY) is set, but this server reports its DAG runs to Dagu Console, so the runs report through it; a run key is for machines without a Dagu server"
 )
 
 // Events configures the DAG runs that reports carry: the runs that finish,
@@ -79,6 +90,16 @@ type Events struct {
 	// events: when the reporter starts without a saved list of them, and
 	// after events were lost. It must be set when Reader is.
 	Statuses RunStatuses
+	// Runs reads the steps of the runs in progress. A nil Runs sends them
+	// without steps.
+	Runs RunFinder
+	// Services reads the service DAGs, which reports list as services and
+	// whose runs they never carry. A nil Services lists none.
+	Services ServiceDAGs
+	// RunKeySet says the configuration sets a run key. Taking the lease then
+	// warns that the key goes unused, since the data directory's runs report
+	// through this process.
+	RunKeySet bool
 }
 
 // StateStore persists encoded reporter state.
@@ -127,6 +148,17 @@ type finishedRun struct {
 	StartedAt   reportTime `json:"started_at"`
 	FinishedAt  string     `json:"finished_at"`
 	FailedSteps []string   `json:"failed_steps"`
+	// Errors say why the run failed; reports carry them only at the errors
+	// level.
+	Errors []stepError `json:"errors,omitempty"`
+	reportedSteps
+}
+
+// stepError is why a run failed: a failed step's error, or the run's own
+// when Step is empty.
+type stepError struct {
+	Step    string `json:"step"`
+	Message string `json:"message"`
 }
 
 // reportGap tells Dagu Console that events after Since were lost.
@@ -140,12 +172,15 @@ type reportedEvent struct {
 	// finished is set for an event that ends an attempt.
 	finished *finishedRun
 	urgent   bool
+	// service is set for the end of a run of a service DAG, which reports
+	// never carry: it only takes the run out of the runs in progress.
+	service bool
 }
 
 // newReportedEvent describes event for Dagu Console. It reports false for an
 // event that reports leave out: an unreported type, a sub-DAG run, an event
-// without a valid status snapshot, or one with a name or ID longer than Dagu
-// Console keeps.
+// without a valid status snapshot, one with a name or ID longer than Dagu
+// Console keeps, or one of a service DAG's run other than its end.
 func newReportedEvent(event *eventstore.Event) (reportedEvent, bool) {
 	traits, ok := reportedEventTypes[event.Type]
 	if !ok {
@@ -161,25 +196,47 @@ func newReportedEvent(event *eventstore.Event) (reportedEvent, bool) {
 	}
 
 	run := newActiveRun(status)
+	if eventstore.IsServiceDAGEvent(event) {
+		// A run of a DAG that became a service while it ran may be in
+		// progress, so its end still takes it out.
+		if !traits.finished {
+			return reportedEvent{}, false
+		}
+		return reportedEvent{change: runChange{run: run, ended: true}, service: true}, true
+	}
 	reported := reportedEvent{change: runChange{run: run, ended: traits.finished}, urgent: traits.urgent}
 	if traits.finished {
-		finishedAt := snapshotTime(status.FinishedAt)
-		if finishedAt == "" {
-			finishedAt = formatTime(event.OccurredAt)
-		}
-		reported.finished = &finishedRun{
-			Workflow:    run.Workflow,
-			DAGRunID:    run.DAGRunID,
-			AttemptID:   run.AttemptID,
-			Status:      run.Status,
-			TriggerType: run.TriggerType,
-			QueuedAt:    run.QueuedAt,
-			StartedAt:   run.StartedAt,
-			FinishedAt:  finishedAt,
-			FailedSteps: failedSteps(status),
-		}
+		finished := newFinishedRun(status, event.OccurredAt)
+		reported.finished = &finished
 	}
 	return reported, true
+}
+
+// newFinishedRun is the run that status ended, as a report carries it, with
+// its errors when it failed. A status without a finish time takes
+// occurredAt.
+func newFinishedRun(status *ir.DAGRunStatus, occurredAt time.Time) finishedRun {
+	run := newActiveRun(status)
+	finishedAt := snapshotTime(status.FinishedAt)
+	if finishedAt == "" {
+		finishedAt = formatTime(occurredAt)
+	}
+	finished := finishedRun{
+		Workflow:    run.Workflow,
+		DAGRunID:    run.DAGRunID,
+		AttemptID:   run.AttemptID,
+		Status:      run.Status,
+		TriggerType: run.TriggerType,
+		QueuedAt:    run.QueuedAt,
+		StartedAt:   run.StartedAt,
+		FinishedAt:  finishedAt,
+		FailedSteps: failedSteps(status),
+	}
+	finished.reportedSteps = runSteps(status)
+	if runFailed(status.Status) {
+		finished.Errors = runErrors(status)
+	}
+	return finished
 }
 
 // failedSteps names the failed steps of status, handlers included.
@@ -195,6 +252,61 @@ func failedSteps(status *ir.DAGRunStatus) []string {
 		}
 	}
 	return names
+}
+
+// runFailed reports whether a run ended without succeeding: failed,
+// aborted, or rejected. A run that partly succeeded did not fail.
+func runFailed(status ir.Status) bool {
+	return status == ir.Failed || status == ir.Aborted || status == ir.Rejected
+}
+
+// runErrors returns why status failed: the errors of its failed steps,
+// handlers included, in run order, else the run's own, at most maxRunErrors
+// of them. Each is without terminal escapes and cut to its last
+// maxErrorBytes, where an error says what went wrong. A step's error is
+// masked as the run's status is, and ends with the tail of its stderr.
+func runErrors(status *ir.DAGRunStatus) []stepError {
+	var errs []stepError
+	for _, node := range status.NodesInRunOrder() {
+		if node.Status != ir.NodeFailed {
+			continue
+		}
+		if message := errorMessage(node.Error); message != "" {
+			errs = append(errs, stepError{Step: truncateBytes(node.Step.Name, maxStepNameBytes), Message: message})
+			if len(errs) == maxRunErrors {
+				return errs
+			}
+		}
+	}
+	if message := errorMessage(status.Error); len(errs) == 0 && message != "" {
+		errs = append(errs, stepError{Message: message})
+	}
+	return errs
+}
+
+// errorMessage is an error as reports carry it: trimmed, without terminal
+// escapes, and cut to its last maxErrorBytes after an ellipsis.
+func errorMessage(text string) string {
+	text = strings.TrimSpace(stringutil.StripANSI(text))
+	if len(text) <= maxErrorBytes {
+		return text
+	}
+	const ellipsis = "…"
+	i := len(text) - (maxErrorBytes - len(ellipsis))
+	for i < len(text) && !utf8.RuneStart(text[i]) {
+		i++
+	}
+	return ellipsis + text[i:]
+}
+
+// withoutErrors returns runs as a level that sends no errors carries them.
+func withoutErrors(runs []finishedRun) []finishedRun {
+	out := make([]finishedRun, len(runs))
+	for i, run := range runs {
+		run.Errors = nil
+		out[i] = run
+	}
+	return out
 }
 
 // truncateBytes shortens s to at most n bytes without splitting a character.
@@ -215,11 +327,22 @@ func formatTime(t time.Time) string {
 // snapshotTime formats a time from a status snapshot, or returns "" when the
 // value is empty or unparseable.
 func snapshotTime(value string) string {
-	t, err := stringutil.ParseTime(value)
-	if err != nil || t.IsZero() {
+	t, ok := snapshotSecond(value)
+	if !ok {
 		return ""
 	}
 	return formatTime(t)
+}
+
+// snapshotSecond parses a time from a status snapshot to the second, as
+// reports carry times, or returns false when the value is empty or
+// unparseable.
+func snapshotSecond(value string) (time.Time, bool) {
+	t, err := stringutil.ParseTime(value)
+	if err != nil || t.IsZero() {
+		return time.Time{}, false
+	}
+	return t.UTC().Truncate(time.Second), true
 }
 
 // position is a point in the event store. Dagu Console has acknowledged the
@@ -255,6 +378,8 @@ type eventState struct {
 	// Active holds the runs in progress as of the position. It is nil while
 	// they are unknown.
 	Active activeSet `json:"active,omitzero"`
+	// Services holds what the last accepted report sent of each service DAG.
+	Services map[string]serviceMark `json:"services,omitempty"`
 }
 
 // eventBatch is what the next report carries from the event store.
@@ -310,6 +435,7 @@ type eventFeed struct {
 	stale         StateStore
 	lease         Lease
 	statuses      RunStatuses
+	steps         *stepReader
 	now           func() time.Time
 	// spawn runs a rebuild in the background.
 	spawn func(func())
@@ -338,6 +464,18 @@ type eventFeed struct {
 	rebuildAfter time.Time
 	standby      bool
 	warning      string
+	// runKeySet warns, on taking the lease, that a run key goes unused.
+	runKeySet bool
+	// services reads the service DAGs; serviceWatch counts down the checks
+	// that read a service DAG whose run ended for a new failed or recovered
+	// event, and sentServices is what the prepared report sent of each, nil
+	// when it listed none.
+	services     ServiceDAGs
+	serviceWatch map[string]int
+	sentServices map[string]serviceMark
+	// serviceUrgent is when each service DAG last called for an early
+	// report.
+	serviceUrgent map[string]time.Time
 }
 
 // newEventFeed returns nil when events has no Reader.
@@ -352,6 +490,9 @@ func newEventFeed(events Events) *eventFeed {
 		stale:         events.Stale,
 		lease:         events.Lease,
 		statuses:      events.Statuses,
+		steps:         &stepReader{runs: events.Runs},
+		services:      events.Services,
+		runKeySet:     events.RunKeySet,
 		now:           time.Now,
 		spawn:         func(fn func()) { go fn() },
 	}
@@ -371,7 +512,7 @@ func (f *eventFeed) poll(ctx context.Context, serverID string, read bool) bool {
 		return false
 	}
 	urgent := f.read(ctx)
-	return urgent || f.activeChanged()
+	return urgent || f.serviceNews(ctx) || f.activeChanged()
 }
 
 // hold takes or keeps the lease.
@@ -395,6 +536,9 @@ func (f *eventFeed) hold(ctx context.Context) bool {
 		f.held, f.standby = true, false
 		f.recovered(warnLease, warnLeaseLost)
 		logger.Info(ctx, "This process reports DAG-run events to Dagu Console")
+		if f.runKeySet {
+			logger.Warn(ctx, warnRunKeyOnServer)
+		}
 		return true
 	case errors.Is(err, dirlock.ErrLockConflict):
 		if !f.standby {
@@ -440,6 +584,7 @@ func (f *eventFeed) load(ctx context.Context, serverID string) bool {
 			ServerID:    serverID,
 			LastEventAt: f.state.LastEventAt,
 			GapSince:    f.gapSince(),
+			Services:    f.state.Services,
 		})
 	default:
 		return true
@@ -528,6 +673,9 @@ func (f *eventFeed) read(ctx context.Context) bool {
 		reported, ok := newReportedEvent(event)
 		if !ok {
 			continue
+		}
+		if reported.service {
+			f.watchService(reported.change.run.Workflow)
 		}
 		size := 0
 		if reported.finished != nil {
@@ -641,6 +789,13 @@ func (f *eventFeed) startRebuild(ctx context.Context) {
 			From:      persis.NewUTC(since),
 			Unbounded: true,
 		})
+		if err == nil && f.services != nil {
+			// Reports carry no run of a service DAG.
+			var names []string
+			if names, err = f.services.Names(ctx); err == nil {
+				statuses = slices.DeleteFunc(statuses, func(s *ir.DAGRunStatus) bool { return slices.Contains(names, s.Name) })
+			}
+		}
 		r.runs, r.err = activeSetOf(statuses), err
 	})
 }
@@ -655,14 +810,24 @@ func (f *eventFeed) stopRebuild() {
 	f.rebuild = nil
 }
 
-// fill adds the prepared finished runs, the runs in progress, and any gap to
-// req.
-func (f *eventFeed) fill(req *reportRequest) {
+// reports reports whether this process reports the events, holding their
+// lease.
+func (f *eventFeed) reports() bool {
+	return f != nil && f.loaded
+}
+
+// fill adds the prepared finished runs, the runs in progress with their
+// steps, and any gap to req.
+func (f *eventFeed) fill(ctx context.Context, req *reportRequest) {
 	if f == nil || !f.loaded {
 		return
 	}
+	f.sentServices = nil
 	if f.batch != nil {
 		req.Finished = f.batch.finished
+		if req.Level != config.ReportErrors {
+			req.Finished = withoutErrors(req.Finished)
+		}
 		req.Cursor = f.batch.token
 	}
 	if !f.state.GapSince.IsZero() {
@@ -677,7 +842,7 @@ func (f *eventFeed) fill(req *reportRequest) {
 	f.sentActive = f.activeReport()
 	if f.sentActive.known {
 		total := f.sentActive.total
-		req.Active, req.ActiveTotal = f.sentActive.runs, &total
+		req.Active, req.ActiveTotal = f.steps.entries(ctx, f.sentActive.runs, f.now()), &total
 	}
 }
 
@@ -692,6 +857,16 @@ func (f *eventFeed) acknowledge(ctx context.Context, ack string) bool {
 	f.batch, f.sent = nil, ""
 	accepted := f.sentActive
 	f.accepted = &accepted
+	// What the report sent of the service DAGs counts once Dagu Console
+	// accepts it, whatever else it carried.
+	if services := f.sentServices; services != nil {
+		f.sentServices = nil
+		next := f.state
+		next.Services = services
+		if !f.save(ctx, next) {
+			return false
+		}
+	}
 	// Only an acknowledgement of the cursor the report carried confirms its
 	// events and gap.
 	confirmed := sent != "" && ack == sent
@@ -826,6 +1001,7 @@ func (f *eventFeed) drop() {
 	f.stopRebuild()
 	f.held, f.loaded, f.fresh = false, false, false
 	f.state, f.batch, f.notified, f.accepted = eventState{}, nil, nil, nil
+	f.serviceWatch, f.sentServices, f.serviceUrgent = nil, nil, nil
 	f.rebuildAfter = time.Time{}
 }
 

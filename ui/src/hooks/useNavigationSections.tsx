@@ -3,11 +3,11 @@
 
 import {
   Activity,
-  AlertTriangle,
   Bell,
   BookOpen,
   ClipboardList,
   FileCode2,
+  CalendarDays,
   FileCog,
   Gauge,
   GitBranch,
@@ -16,9 +16,10 @@ import {
   Layers,
   Network,
   Package,
-  Radar,
+  Plug,
   ScrollText,
   Server,
+  Settings,
   SlidersHorizontal,
   SquareTerminal,
   Users,
@@ -75,7 +76,6 @@ export function useNavigationSections(): {
     config.authMode !== 'builtin'
       ? config.permissions.writeDags
       : roleAtLeast(user?.role ?? null, UserRole.developer);
-  const canManageIncidents = canManageNotifications;
   const canAccessSystemStatus = useCanAccessSystemStatus();
   const canAccessGitSync = useCanAccessGitSync();
   const canManageWebhooks = useCanManageWebhooks();
@@ -144,21 +144,6 @@ export function useNavigationSections(): {
             '/notification-channels',
           ],
         },
-        canManageIncidents && {
-          to: '/incidents',
-          text: t('navigation.incidents'),
-          icon: <AlertTriangle size={16} />,
-          activePaths: [
-            '/incidents',
-            '/incident-providers',
-            '/incident-policies',
-          ],
-        },
-        isAdmin && {
-          to: '/license#monitoring',
-          text: t('navigation.externalMonitoring'),
-          icon: <Radar size={16} />,
-        },
       ],
     },
     {
@@ -170,10 +155,25 @@ export function useNavigationSections(): {
           text: t('navigation.profilesSecrets'),
           icon: <SlidersHorizontal size={16} />,
         },
+        config.connectionsEnabled === true && {
+          to: '/connections',
+          text: t('navigation.connections'),
+          icon: <Plug size={16} />,
+        },
         canWrite && {
           to: '/base-config',
           text: t('navigation.baseConfig'),
           icon: <FileCog size={16} />,
+        },
+        {
+          to: '/calendars',
+          text: t('navigation.calendars'),
+          icon: <CalendarDays size={16} />,
+        },
+        {
+          to: '/nodes',
+          text: t('navigation.nodes'),
+          icon: <Server size={16} />,
         },
         canManageWebhooks && {
           to: '/webhooks',
@@ -208,9 +208,9 @@ export function useNavigationSections(): {
           icon: <KeyRound size={16} />,
         },
         {
-          to: '/remote-nodes',
-          text: t('navigation.remoteNodes'),
-          icon: <Server size={16} />,
+          to: '/settings',
+          text: t('navigation.settings'),
+          icon: <Settings size={16} />,
         },
         config.terminalEnabled && {
           to: '/terminal',

@@ -11,6 +11,7 @@ import (
 
 	"github.com/dagucloud/dagu/v2/api/v1"
 	"github.com/dagucloud/dagu/v2/internal/ir"
+	"github.com/dagucloud/dagu/v2/internal/proc"
 	"github.com/dagucloud/dagu/v2/internal/test"
 	"github.com/stretchr/testify/require"
 )
@@ -161,4 +162,128 @@ steps:
 			Singleton: &singleton,
 		}).ExpectStatus(http.StatusConflict).Send(t)
 	})
+}
+
+// A DAG with a restart_policy has one run at a time: no request starts a run
+// next to the active one. Once none is active, a manual start works again. The
+// process of an ended run, which cleans up after the final status, changes
+// neither.
+func TestServiceDAGRunsOneAtATime(t *testing.T) {
+	server := test.SetupServer(t)
+
+	const name = "service_dag"
+	spec := fmt.Sprintf(`name: %s
+restart_policy: always
+restart_wait_sec: 1
+steps:
+  - name: main
+    run: echo ok
+`, name)
+	server.Client().Post("/api/v1/dags", api.CreateNewDAGJSONRequestBody{Name: name, Spec: &spec}).
+		ExpectStatus(http.StatusCreated).Send(t)
+
+	start := func() *ir.DAGRunStatus {
+		var started api.ExecuteDAG200JSONResponse
+		server.Client().Post("/api/v1/dags/"+name+"/start", api.ExecuteDAGJSONRequestBody{}).
+			ExpectStatus(http.StatusOK).Send(t).Unmarshal(t, &started)
+		return waitForDAGRunStatus(t, server, name, started.DagRunId, 10*time.Second, func(status *ir.DAGRunStatus) bool {
+			return status.Status == ir.Succeeded
+		})
+	}
+	holdProcRecord(t, server, start())
+	last := start()
+	holdProcRecord(t, server, last)
+	ended := last.DAGRunID
+
+	server.Client().Post("/api/v1/dags/"+name+"/enqueue", api.EnqueueDAGDAGRunJSONRequestBody{}).
+		ExpectStatus(http.StatusOK).Send(t)
+
+	specName := name
+	for _, tt := range []struct {
+		name string
+		path string
+		body any
+	}{
+		{"Start", "/api/v1/dags/" + name + "/start", api.ExecuteDAGJSONRequestBody{}},
+		{"StartSteps", "/api/v1/dags/" + name + "/start", api.ExecuteDAGJSONRequestBody{Steps: &[]string{"main"}}},
+		{"StartSync", "/api/v1/dags/" + name + "/start-sync", api.ExecuteDAGSyncJSONRequestBody{Timeout: 5}},
+		{"Enqueue", "/api/v1/dags/" + name + "/enqueue", api.EnqueueDAGDAGRunJSONRequestBody{}},
+		{"StartFromSpec", "/api/v1/dag-runs", api.ExecuteDAGRunFromSpecJSONRequestBody{Spec: spec, Name: &specName}},
+		{"EnqueueFromSpec", "/api/v1/dag-runs/enqueue", api.EnqueueDAGRunFromSpecJSONRequestBody{Spec: spec, Name: &specName}},
+		{"Retry", "/api/v1/dag-runs/" + name + "/" + ended + "/retry", api.RetryDAGRunJSONRequestBody{DagRunId: ended}},
+		{"Reschedule", "/api/v1/dag-runs/" + name + "/" + ended + "/reschedule", api.RescheduleDAGRunJSONRequestBody{}},
+		{"EditRetry", "/api/v1/dag-runs/" + name + "/" + ended + "/edit-retry", api.EditRetryDAGRunJSONRequestBody{Spec: spec}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server.Client().Post(tt.path, tt.body).ExpectStatus(http.StatusConflict).Send(t)
+		})
+	}
+}
+
+// holdProcRecord keeps a live process record for an ended run until the test
+// ends, as the run's process does while it cleans up.
+func holdProcRecord(t *testing.T, server test.Server, status *ir.DAGRunStatus) {
+	t.Helper()
+
+	group := (&ir.DAG{Name: status.Name}).ProcGroup()
+	// The record of the run's own process may share the file name of this one.
+	require.Eventually(t, func() bool {
+		alive, err := server.ProcRepository.IsRunAlive(server.Context, group, status.DAGRun())
+		return err == nil && !alive
+	}, 10*time.Second, 50*time.Millisecond)
+	handle, err := server.ProcRepository.Acquire(server.Context, group, proc.ProcMeta{
+		Name:         status.Name,
+		DAGRunID:     status.DAGRunID,
+		AttemptID:    status.AttemptID,
+		RootName:     status.Name,
+		RootDAGRunID: status.DAGRunID,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, handle.Stop(server.Context)) })
+}
+
+// The scheduler follows the current definition, so neither a run whose snapshot
+// predates the restart_policy nor a spec in the request gets around it.
+func TestServiceDAGFollowsCurrentDefinition(t *testing.T) {
+	server := test.SetupServer(t)
+
+	const name = "service_dag_later"
+	const steps = `steps:
+  - name: main
+    run: echo ok
+`
+	plain := steps
+	server.Client().Post("/api/v1/dags", api.CreateNewDAGJSONRequestBody{Name: name, Spec: &plain}).
+		ExpectStatus(http.StatusCreated).Send(t)
+
+	var started api.ExecuteDAG200JSONResponse
+	server.Client().Post("/api/v1/dags/"+name+"/start", api.ExecuteDAGJSONRequestBody{}).
+		ExpectStatus(http.StatusOK).Send(t).Unmarshal(t, &started)
+	ended := started.DagRunId
+	waitForDAGRunStatus(t, server, name, ended, 10*time.Second, func(status *ir.DAGRunStatus) bool {
+		return status.Status == ir.Succeeded
+	})
+
+	server.Client().Put("/api/v1/dags/"+name+"/spec", api.UpdateDAGSpecJSONRequestBody{
+		Spec: "restart_policy: always\nrestart_wait_sec: 1\n" + steps,
+	}).ExpectStatus(http.StatusOK).Send(t)
+	server.Client().Post("/api/v1/dags/"+name+"/enqueue", api.EnqueueDAGDAGRunJSONRequestBody{}).
+		ExpectStatus(http.StatusOK).Send(t)
+
+	specName := name
+	for _, tt := range []struct {
+		name string
+		path string
+		body any
+	}{
+		{"Retry", "/api/v1/dag-runs/" + name + "/" + ended + "/retry", api.RetryDAGRunJSONRequestBody{DagRunId: ended}},
+		{"Reschedule", "/api/v1/dag-runs/" + name + "/" + ended + "/reschedule", api.RescheduleDAGRunJSONRequestBody{}},
+		{"EditRetry", "/api/v1/dag-runs/" + name + "/" + ended + "/edit-retry", api.EditRetryDAGRunJSONRequestBody{Spec: "name: " + name + "\n" + steps}},
+		{"StartFromSpec", "/api/v1/dag-runs", api.ExecuteDAGRunFromSpecJSONRequestBody{Spec: steps, Name: &specName}},
+		{"EnqueueFromSpec", "/api/v1/dag-runs/enqueue", api.EnqueueDAGRunFromSpecJSONRequestBody{Spec: steps, Name: &specName}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server.Client().Post(tt.path, tt.body).ExpectStatus(http.StatusConflict).Send(t)
+		})
+	}
 }

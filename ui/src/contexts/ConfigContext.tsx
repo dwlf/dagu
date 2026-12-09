@@ -64,8 +64,18 @@ export type Config = {
   proxyButtonLabel: string;
   terminalEnabled: boolean;
   gitSyncEnabled: boolean;
+  /** Whether the server's experimental_connections switch is on. */
+  connectionsEnabled?: boolean;
   updateAvailable: boolean;
   latestVersion: string;
+  upgradeCommand: string;
+  /** How Dagu was installed, such as binary, homebrew, or container. */
+  installMethod: string;
+  restartRequired: boolean;
+  restartCommand: string;
+  restartStopsRuns: boolean;
+  restartCanKeepRuns: boolean;
+  webUpgradeAvailable: boolean;
   permissions: {
     writeDags: boolean;
     runDags: boolean;

@@ -15,8 +15,10 @@ type Definition struct {
 	APIBaseURL         string       `mapstructure:"api_base_url"` // Deprecated: use APIBasePath
 	Headless           *bool        `mapstructure:"headless"`
 	CheckUpdates       *bool        `mapstructure:"check_updates"`
+	AllowWebUpgrade    *bool        `mapstructure:"allow_web_upgrade"`
 	TLS                *TLSDef      `mapstructure:"tls"`
 	CORSAllowedOrigins []string     `mapstructure:"cors_allowed_origins"`
+	AllowedHosts       []string     `mapstructure:"allowed_hosts"`
 	IPAccess           *IPAccessDef `mapstructure:"ip_access"`
 
 	// Core settings
@@ -112,9 +114,13 @@ type OpenCodeDef struct {
 // BrowserDef configures the browsers that browser steps start on this host.
 type BrowserDef struct {
 	Sandbox                 *bool                         `mapstructure:"sandbox"`
+	MaxOpen                 *int                          `mapstructure:"max_open"`
+	SlotsDir                string                        `mapstructure:"slots_dir"`
 	ClientCertificates      []BrowserClientCertificateDef `mapstructure:"client_certificates"`
 	TrustedCAs              []BrowserTrustedCADef         `mapstructure:"trusted_cas"`
 	GuardClientCertificates *bool                         `mapstructure:"guard_client_certificates"`
+	WriteGate               string                        `mapstructure:"write_gate"`
+	WritePolicy             string                        `mapstructure:"write_policy"`
 }
 
 // BrowserClientCertificateDef is a TLS client certificate that browsers on
@@ -138,8 +144,9 @@ type BrowserTrustedCADef struct {
 
 // DAGDiscoveryDef configures DAG definition discovery.
 type DAGDiscoveryDef struct {
-	Recursive *bool `mapstructure:"recursive"`
-	Symlinks  *bool `mapstructure:"symlinks"`
+	Recursive *bool    `mapstructure:"recursive"`
+	Symlinks  *bool    `mapstructure:"symlinks"`
+	SkipDirs  []string `mapstructure:"skip_directories"`
 }
 
 // -----------------------------------------------------------------------------
@@ -174,8 +181,9 @@ type AuthDef struct {
 
 // AuthBasicDef configures basic authentication credentials.
 type AuthBasicDef struct {
-	Username string `mapstructure:"username"`
-	Password string `mapstructure:"password"`
+	Username     string `mapstructure:"username"`
+	Password     string `mapstructure:"password"`
+	PasswordFile string `mapstructure:"password_file"`
 }
 
 // AuthBuiltinDef configures builtin authentication with RBAC.
@@ -186,14 +194,16 @@ type AuthBuiltinDef struct {
 
 // TokenConfigDef configures JWT token settings.
 type TokenConfigDef struct {
-	Secret string `mapstructure:"secret"`
-	TTL    string `mapstructure:"ttl"`
+	Secret     string `mapstructure:"secret"`
+	SecretFile string `mapstructure:"secret_file"`
+	TTL        string `mapstructure:"ttl"`
 }
 
 // InitialAdminDef configures the initial admin user for auto-provisioning.
 type InitialAdminDef struct {
-	Username string `mapstructure:"username"`
-	Password string `mapstructure:"password"`
+	Username     string `mapstructure:"username"`
+	Password     string `mapstructure:"password"`
+	PasswordFile string `mapstructure:"password_file"`
 }
 
 // AuthOIDCDef configures OIDC authentication.
@@ -201,8 +211,9 @@ type InitialAdminDef struct {
 type AuthOIDCDef struct {
 	// ClientID is the OAuth client identifier (Go naming: ID not Id).
 	// mapstructure tag uses lowercase "client_id" for YAML compatibility.
-	ClientID     string `mapstructure:"client_id"`
-	ClientSecret string `mapstructure:"client_secret"`
+	ClientID         string `mapstructure:"client_id"`
+	ClientSecret     string `mapstructure:"client_secret"`
+	ClientSecretFile string `mapstructure:"client_secret_file"`
 	// ClientURL is the application callback URL (Go naming: URL not Url).
 	// mapstructure tag uses lowercase "client_url" for YAML compatibility.
 	ClientURL      string              `mapstructure:"client_url"`
@@ -225,6 +236,9 @@ type OIDCRoleMappingDef struct {
 	RoleAttributePath      string                          `mapstructure:"role_attribute_path"`      // jq expression for role extraction
 	RoleAttributeStrict    *bool                           `mapstructure:"role_attribute_strict"`    // Deny login if no global or workspace mapping matches
 	SkipOrgRoleSync        *bool                           `mapstructure:"skip_org_role_sync"`       // Keep first-login authorization assignments
+
+	ProjectMappings      map[string][]ProjectMappingGrant `mapstructure:"project_mappings"`       // IdP group -> project grants
+	DefaultProjectAccess string                           `mapstructure:"default_project_access"` // Default: "all"; required with project mappings
 }
 
 // AuthTrustedProxyDef configures authentication delegated to an authenticating reverse proxy.
@@ -251,6 +265,9 @@ type TrustedProxyRoleMappingDef struct {
 	DefaultWorkspaceAccess *string                                 `mapstructure:"default_workspace_access" yaml:"default_workspace_access"`
 	RequireMapping         *bool                                   `mapstructure:"require_mapping" yaml:"require_mapping"`
 	SkipOrgRoleSync        *bool                                   `mapstructure:"skip_org_role_sync" yaml:"skip_org_role_sync"`
+
+	ProjectMappings      map[string][]ProjectMappingGrant `mapstructure:"project_mappings" yaml:"project_mappings"`
+	DefaultProjectAccess *string                          `mapstructure:"default_project_access" yaml:"default_project_access"`
 }
 
 // PermissionsDef configures UI and API permissions.
@@ -265,8 +282,9 @@ type PermissionsDef struct {
 
 // PathsDef configures file system paths.
 type PathsDef struct {
-	DAGsDir string `mapstructure:"dags_dir"`
-	WikiDir string `mapstructure:"wiki_dir"`
+	DAGsDir     string `mapstructure:"dags_dir"`
+	ProjectsDir string `mapstructure:"projects_dir"`
+	WikiDir     string `mapstructure:"wiki_dir"`
 	// DocsDir is the deprecated name for WikiDir.
 	DocsDir            string `mapstructure:"docs_dir"`
 	Executable         string `mapstructure:"executable"`
@@ -279,6 +297,7 @@ type PathsDef struct {
 	AdminLogsDir       string `mapstructure:"admin_logs_dir"`
 	EventStoreDir      string `mapstructure:"event_store_dir"`
 	BaseConfig         string `mapstructure:"base_config"`
+	CalendarsDir       string `mapstructure:"calendars_dir"`
 	AltDagsDir         string `mapstructure:"alt_dags_dir"`
 	DAGRunsDir         string `mapstructure:"dag_runs_dir"`
 	DAGRunWorkDir      string `mapstructure:"dag_run_work_dir"`
@@ -331,6 +350,7 @@ type AlibabaSecretsDef struct {
 type VaultSecretsDef struct {
 	Address    string `mapstructure:"address"`
 	Token      string `mapstructure:"token"`
+	TokenFile  string `mapstructure:"token_file"`
 	CACert     string `mapstructure:"ca_cert"`
 	ClientCert string `mapstructure:"client_cert"`
 	ClientKey  string `mapstructure:"client_key"`
@@ -372,22 +392,34 @@ type PeerDef struct {
 	KeyFile       string `mapstructure:"key_file"`
 	ClientCaFile  string `mapstructure:"client_ca_file"`
 	SkipTLSVerify bool   `mapstructure:"skip_tls_verify"`
-	Insecure      bool   `mapstructure:"insecure"`       // Use h2c instead of TLS
+	Insecure      bool   `mapstructure:"insecure"`       // Unset is not false; see Peer.InsecureUnset
 	MaxRetries    int    `mapstructure:"max_retries"`    // Default: 10
 	RetryInterval string `mapstructure:"retry_interval"` // Default: 1s
+	// Token is the shared token that peers send to the coordinator. When
+	// empty, peers use the token the coordinator generates in the data
+	// directory.
+	Token string `mapstructure:"token"`
+	// CACertFile is the peer CA certificate. On a coordinator it is the CA
+	// that signs peer certificates, with CAKeyFile. On other processes it is
+	// the CA that signs coordinator certificates.
+	CACertFile string `mapstructure:"ca_cert_file"`
+	// CAKeyFile is the private key of CACertFile. Only a coordinator reads it.
+	CAKeyFile string `mapstructure:"ca_key_file"`
 }
 
 // RemoteNodeDef configures a remote node connection.
 type RemoteNodeDef struct {
-	Name              string `mapstructure:"name"`
-	Description       string `mapstructure:"description"`
-	APIBaseURL        string `mapstructure:"api_base_url"`
-	AuthType          string `mapstructure:"auth_type"`
-	BasicAuthUsername string `mapstructure:"basic_auth_username"`
-	BasicAuthPassword string `mapstructure:"basic_auth_password"`
-	AuthToken         string `mapstructure:"auth_token"`
-	SkipTLSVerify     bool   `mapstructure:"skip_tls_verify"`
-	Timeout           int    `mapstructure:"timeout"` // seconds; 0 = use default
+	Name                  string `mapstructure:"name"`
+	Description           string `mapstructure:"description"`
+	APIBaseURL            string `mapstructure:"api_base_url"`
+	AuthType              string `mapstructure:"auth_type"`
+	BasicAuthUsername     string `mapstructure:"basic_auth_username"`
+	BasicAuthPassword     string `mapstructure:"basic_auth_password"`
+	BasicAuthPasswordFile string `mapstructure:"basic_auth_password_file"`
+	AuthToken             string `mapstructure:"auth_token"`
+	AuthTokenFile         string `mapstructure:"auth_token_file"`
+	SkipTLSVerify         bool   `mapstructure:"skip_tls_verify"`
+	Timeout               int    `mapstructure:"timeout"` // seconds; 0 = use default
 }
 
 // -----------------------------------------------------------------------------
@@ -404,6 +436,10 @@ type CoordinatorDef struct {
 	// WorkerWaitTimeout is a duration string such as "2m". Default: 2m; "0"
 	// refuses a dispatch with no healthy matching worker at once.
 	WorkerWaitTimeout string `mapstructure:"worker_wait_timeout"`
+	// RequireToken rejects calls that do not carry the peer token.
+	RequireToken bool `mapstructure:"require_token"`
+	// RequireTLS refuses calls over h2c on a coordinator with a peer CA.
+	RequireTLS bool `mapstructure:"require_tls"`
 }
 
 // WorkerDef configures the worker.
@@ -419,7 +455,9 @@ type WorkerDef struct {
 	Labels any `mapstructure:"labels"`
 	// Coordinators accepts either a single string URL or []string of URLs.
 	// When string, used as single coordinator address.
-	Coordinators any              `mapstructure:"coordinators"`
+	Coordinators any `mapstructure:"coordinators"`
+	// Invite lets the worker join over built-in TLS: dagu1.<pin>.<secret>.
+	Invite       string           `mapstructure:"invite"`
 	PostgresPool *PostgresPoolDef `mapstructure:"postgres_pool"`
 }
 
@@ -443,11 +481,14 @@ type SchedulerDef struct {
 	Port                    int    `mapstructure:"port"`
 	LockStaleThreshold      string `mapstructure:"lock_stale_threshold"`      // Default: 30s
 	LockRetryInterval       string `mapstructure:"lock_retry_interval"`       // Default: 5s
-	ZombieDetectionInterval string `mapstructure:"zombie_detection_interval"` // Default: 45s, 0 to disable
+	ZombieDetectionInterval string `mapstructure:"zombie_detection_interval"` // Default: 45s; 0 disables the scheduler's check, and the coordinator then uses 45s
 	RetryFailureWindow      string `mapstructure:"retry_failure_window"`      // Default: 24h, 0 to disable retry scanning. Current limitation: the window is evaluated from the original DAG-run timestamp/day bucket, not the latest failed attempt timestamp.
+	FailoverRecoveryWindow  string `mapstructure:"failover_recovery_window"`  // Default: 2m, 0 to disable
 	HeartbeatInterval       string `mapstructure:"heartbeat_interval"`        // Deprecated: use proc.heartbeat_interval
 	StaleThreshold          string `mapstructure:"stale_threshold"`           // Deprecated: use proc.stale_threshold
 	FailureThreshold        int    `mapstructure:"failure_threshold"`         // Default: 3
+	WakeHold                string `mapstructure:"wake_hold"`                 // Default: 0, no hold after the host wakes
+	BackfillMaxSlots        int    `mapstructure:"backfill_max_slots"`        // Default: 10000
 }
 
 // QueueConfigDef configures global queue settings.
@@ -461,6 +502,8 @@ type SignalHandlingDef struct {
 	// EnablePropagation forwards shutdown signals received by a supervising
 	// process (server, scheduler, start-all) to running DAG-run subprocesses.
 	EnablePropagation *bool `mapstructure:"enable_propagation"`
+	// DrainTimeout is a duration string such as "5m". Default: 0.
+	DrainTimeout string `mapstructure:"drain_timeout"`
 }
 
 // QueueDef configures an individual queue.
@@ -530,10 +573,12 @@ type GitSyncDef struct {
 
 // GitSyncAuthDef configures Git authentication.
 type GitSyncAuthDef struct {
-	Type          string `mapstructure:"type"` // "token" or "ssh", default: token
-	Token         string `mapstructure:"token"`
-	SSHKeyPath    string `mapstructure:"ssh_key_path"`
-	SSHPassphrase string `mapstructure:"ssh_passphrase"`
+	Type              string `mapstructure:"type"` // "token" or "ssh", default: token
+	Token             string `mapstructure:"token"`
+	TokenFile         string `mapstructure:"token_file"`
+	SSHKeyPath        string `mapstructure:"ssh_key_path"`
+	SSHPassphrase     string `mapstructure:"ssh_passphrase"`
+	SSHPassphraseFile string `mapstructure:"ssh_passphrase_file"`
 }
 
 // GitSyncAutoSyncDef configures automatic synchronization.
@@ -593,4 +638,15 @@ type LicenseDef struct {
 // CloudDef configures what a licensed server shares with Dagu Console.
 type CloudDef struct {
 	Report string `mapstructure:"report"` // off, health, or runs; unset reports nothing
+	Audit  string `mapstructure:"audit"`  // off, changes, or all; unset sends nothing
+	// AuditDrainTimeout is a duration string such as "25s"; "0" stops sending
+	// at once. Default: 25s.
+	AuditDrainTimeout string `mapstructure:"audit_drain_timeout"`
+	// RemoteAccess is off, viewer, operator, or developer; unset is chosen in the UI.
+	RemoteAccess string `mapstructure:"remote_access"`
+	// RemoteApprovals is unset to choose in the UI.
+	RemoteApprovals *bool `mapstructure:"remote_approvals"`
+	// RunKey is a run key from Dagu Console; with it, top-level runs report
+	// themselves as job runs.
+	RunKey string `mapstructure:"run_key"`
 }

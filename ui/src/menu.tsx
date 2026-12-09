@@ -34,13 +34,18 @@ import { useUserPreferences } from './contexts/UserPreference';
 import { ThemeSelector } from './components/ThemeSelector';
 import { WorkspaceSelector } from './components/workspace/WorkspaceSelector';
 import { LanguageSelector } from './components/LanguageSelector';
+import { WorkspaceDeprecationNotice } from './components/WorkspaceDeprecationNotice';
 import { useI18n } from './i18n/I18nProvider';
 import { useNavigationSections } from './hooks/useNavigationSections';
 import { useScrollFade } from './hooks/useScrollFade';
+import { useConnectionAttention } from '@/hooks/useConnectionAttention';
 import {
   commandPaletteShortcut,
   useCommandPalette,
 } from './components/command-palette/CommandPaletteProvider';
+
+// The Connections item shows a badge while a connection needs reconnecting.
+const CONNECTIONS_PATH = '/connections';
 
 type NavItemProps = {
   to: string;
@@ -52,6 +57,11 @@ type NavItemProps = {
   activePaths?: string | string[];
   reorderable?: boolean;
   suppressActive?: boolean;
+  /**
+   * When set, a dot marks the item. The title tells why, and a screen
+   * reader hears the label after the item's text.
+   */
+  badge?: { title: string; label: string };
 };
 
 type MainListItemsProps = {
@@ -124,6 +134,7 @@ function NavItem({
   activePaths,
   reorderable = false,
   suppressActive = false,
+  badge,
 }: NavItemProps): React.ReactElement {
   const location = useLocation();
   const { t } = useI18n();
@@ -163,10 +174,21 @@ function NavItem({
           reorderable ? 'Alt+ArrowUp Alt+ArrowDown' : undefined
         }
         title={
-          isOpen ? (reorderable ? t('navigation.reorderBookmark') : '') : text
+          badge?.title ??
+          (isOpen ? (reorderable ? t('navigation.reorderBookmark') : '') : text)
         }
       >
-        {icon && <div className={iconClassName}>{icon}</div>}
+        {icon && (
+          <div className={cn(iconClassName, 'relative')}>
+            {icon}
+            {badge && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 -top-1 size-2 rounded-full bg-error"
+              />
+            )}
+          </div>
+        )}
         <span
           className={cn(
             'text-sm font-medium whitespace-nowrap overflow-hidden',
@@ -184,6 +206,7 @@ function NavItem({
         >
           {text}
         </span>
+        {badge && <span className="sr-only">{badge.label}</span>}
         {reorderable && isOpen && (
           <GripVertical
             size={14}
@@ -463,7 +486,29 @@ export const mainListItems = React.forwardRef<
     ...item,
     suppressActive: pinnedViewActive[item.to] ?? false,
   }));
-  const navSections = navigation.sections;
+  const attention = useConnectionAttention();
+  // The link opens a workspace that holds a connection to reconnect.
+  const connectionsItem =
+    attention.needsReconnect > 0
+      ? {
+          to: `${CONNECTIONS_PATH}?${new URLSearchParams({ workspace: attention.workspaces[0] ?? '' })}`,
+          activePaths: [CONNECTIONS_PATH],
+          badge: {
+            title: t('navigation.connectionsNeedReconnect', {
+              count: attention.needsReconnect,
+            }),
+            label: t('navigation.needReconnectSuffix', {
+              count: attention.needsReconnect,
+            }),
+          },
+        }
+      : {};
+  const navSections = navigation.sections.map((section) => ({
+    ...section,
+    items: section.items.map((item) =>
+      item.to === CONNECTIONS_PATH ? { ...item, ...connectionsItem } : item
+    ),
+  }));
 
   const title = config.title || DEFAULT_TITLE;
   const titleInitial = getTitleInitial(title);
@@ -564,8 +609,12 @@ export const mainListItems = React.forwardRef<
                   onSelectWorkspace={(selection) =>
                     void selectWorkspace?.(selection)
                   }
-                  onCreate={(name) => void createWorkspace?.(name)}
-                  onDelete={(id) => void deleteWorkspace?.(id)}
+                  onCreate={async (name) => {
+                    await createWorkspace?.(name);
+                  }}
+                  onDelete={async (id) => {
+                    await deleteWorkspace?.(id);
+                  }}
                   canWrite={canWrite && isOpen}
                   variant="sidebar"
                   collapsed={!isOpen}
@@ -694,7 +743,9 @@ export const mainListItems = React.forwardRef<
               )}
               {items.map((item) => (
                 <NavItem
-                  key={item.to}
+                  // The path, without the query a badge may add, keeps the
+                  // link, and its focus, when the badge comes and goes.
+                  key={item.to.split('?')[0]}
                   {...item}
                   isOpen={isOpen}
                   onClick={onNavItemClick}
@@ -721,6 +772,7 @@ export const mainListItems = React.forwardRef<
           </div>
           <ThemeSelector compact />
           <LanguageSelector variant="sidebar" compact />
+          <WorkspaceDeprecationNotice />
         </div>
         <div
           className={cn(
@@ -733,9 +785,11 @@ export const mainListItems = React.forwardRef<
               {isOpen ? `v${config.version}` : config.version.split('.')[0]}
             </span>
           )}
-          <div className="min-w-0">
-            <LicenseBadge onNavigate={onNavItemClick} compact={!isOpen} />
-          </div>
+          <LicenseBadge
+            onNavigate={onNavItemClick}
+            compact={!isOpen}
+            className="font-mono text-[11px]"
+          />
         </div>
       </div>
     </div>

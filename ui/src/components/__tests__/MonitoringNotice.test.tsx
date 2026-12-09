@@ -7,6 +7,7 @@ import * as React from 'react';
 import { SWRConfig } from 'swr';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  LicenseAuditLevel,
   LicenseMonitoringLevel,
   LicenseStatusResponseConnectedVia,
 } from '@/api/v1/schema';
@@ -60,12 +61,19 @@ const online: LicenseStatus = {
 
 const unchosen: LicenseMonitoring = {
   level: LicenseMonitoringLevel.off,
+  auditLevel: LicenseAuditLevel.off,
   configured: false,
   chosen: false,
   noticeDismissed: false,
 };
 
 const notice = 'Monitor this server from Dagu Console';
+
+const atRuns: LicenseMonitoring = {
+  ...unchosen,
+  level: LicenseMonitoringLevel.runs,
+  chosen: true,
+};
 
 // Serves monitoring the way the server does: PUT chooses a level and POST
 // dismisses the notice.
@@ -75,7 +83,11 @@ function serve(initial: LicenseMonitoring) {
     GET: vi.fn(() => Promise.resolve({ data: monitoring })),
     PUT: vi.fn(
       (_path: string, init: { body: { level: LicenseMonitoringLevel } }) => {
-        monitoring = { ...monitoring, level: init.body.level, chosen: true };
+        monitoring = {
+          ...monitoring,
+          level: init.body.level,
+          chosen: true,
+        };
         return Promise.resolve({ data: monitoring });
       }
     ),
@@ -169,6 +181,7 @@ describe('MonitoringNotice', () => {
 
   it.each([
     ['the level is chosen', { ...unchosen, chosen: true }],
+    ['it reports run status without error messages', atRuns],
     ['the configuration sets the level', { ...unchosen, configured: true }],
     ['it was dismissed', { ...unchosen, noticeDismissed: true }],
   ])('is not shown when %s', async (_case, monitoring) => {

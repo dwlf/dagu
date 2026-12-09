@@ -965,6 +965,26 @@ func TestLoadDAG(t *testing.T) {
 		}
 	})
 
+	// The child of a command step with nodes runs that step alone, with the
+	// parent run's params.
+	t.Run("NodeStep", func(t *testing.T) {
+		t.Parallel()
+		handler := &remoteTaskHandler{config: &config.Config{}}
+		loaded, err := handler.loadDAG(context.Background(), &coordinatorv1.Task{
+			Target:     "rollout",
+			Definition: "params:\n  - version: \"\"\nsteps:\n  - name: prepare\n    run: echo prepare\n  - name: deploy\n    run: echo ${params.version}\n    nodes: web\n",
+			Params:     "version=1.2",
+			BoundNode:  "tokyo-gw",
+			NodeStep:   "deploy",
+		})
+		require.NoError(t, err)
+		t.Cleanup(loaded.cleanup)
+		require.Len(t, loaded.dag.Steps, 1)
+		assert.Equal(t, "deploy", loaded.dag.Steps[0].Name)
+		assert.True(t, loaded.dag.NodeRequired)
+		assert.Contains(t, loaded.dag.Params, "version=1.2")
+	})
+
 	t.Run("FromDefinition", func(t *testing.T) {
 		t.Parallel()
 
@@ -1454,6 +1474,55 @@ func TestHandleStart(t *testing.T) {
 	})
 }
 
+// A run executed from a queued status records the trigger a local
+// execution would: a queued run keeps its own, a retry records retry, and a
+// retried backfill run stays a backfill run. The load failure is the first
+// status a worker reports.
+func TestHandleRetryLoadErrorRecordsTrigger(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		previous ir.DAGRunStatus
+		want     ir.TriggerType
+	}{
+		{"queued run", ir.DAGRunStatus{Status: ir.Queued, TriggerType: ir.TriggerTypeManual}, ir.TriggerTypeManual},
+		{"retry", ir.DAGRunStatus{Status: ir.Queued, TriggerType: ir.TriggerTypeRetry}, ir.TriggerTypeRetry},
+		{"backfill retry", ir.DAGRunStatus{Status: ir.Queued, TriggerType: ir.TriggerTypeRetry, BackfillID: "bf123456"}, ir.TriggerTypeBackfill},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tc.previous.Name, tc.previous.DAGRunID = "queued-dag", "run-1"
+			previous, err := convert.DAGRunStatusToProto(&tc.previous)
+			require.NoError(t, err)
+
+			var reported *ir.DAGRunStatus
+			client := newMockRemoteCoordinatorClient()
+			client.ReportStatusFunc = func(_ context.Context, req *coordinatorv1.ReportStatusRequest) (*coordinatorv1.ReportStatusResponse, error) {
+				reported, err = convert.ProtoToDAGRunStatus(req.Status)
+				return &coordinatorv1.ReportStatusResponse{Accepted: true}, err
+			}
+			handler := &remoteTaskHandler{
+				workerID:          "test-worker",
+				coordinatorClient: client,
+				config:            &config.Config{Paths: config.PathsConfig{DAGsDir: t.TempDir()}},
+			}
+
+			err = handler.handleRetry(context.Background(), &coordinatorv1.Task{
+				Operation:      coordinatorv1.Operation_OPERATION_RETRY,
+				Target:         "queued-dag",
+				DagRunId:       "run-1",
+				Definition:     `invalid: yaml: content: [[[`,
+				PreviousStatus: previous,
+			})
+			require.ErrorContains(t, err, "failed to load DAG")
+			require.NotNil(t, reported)
+			assert.Equal(t, tc.want, reported.TriggerType)
+		})
+	}
+}
+
 func TestRemoteHandler_UniqueLogDirs(t *testing.T) {
 	t.Parallel()
 
@@ -1843,6 +1912,83 @@ func TestCreateAgentEnv_MkdirAllError(t *testing.T) {
 	}
 }
 
+// The child of a command step with nodes runs that step alone also when its
+// definition comes in a workspace bundle, as a step with dependencies sends
+// it.
+func TestLoadDAGNarrowsWorkspaceNodeStep(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "deploy.sh"), []byte("true"), 0o600))
+	definition := []byte(`name: rollout
+steps:
+  - name: prepare
+    run: echo prepare
+  - name: deploy
+    run: sh deploy.sh
+    dependencies: deploy.sh
+    nodes: web
+`)
+	desc, archive, err := workspacebundle.PackDirectory(root, workspacebundle.PackOptions{
+		DAGPath:  "dag.yaml",
+		DAGData:  definition,
+		Includes: []string{"deploy.sh"},
+	})
+	require.NoError(t, err)
+	client := &workspaceRemoteCoordinatorClient{
+		mockRemoteCoordinatorClient: newMockRemoteCoordinatorClient(),
+		data:                        archive,
+	}
+	handler := &remoteTaskHandler{coordinatorClient: client, config: &config.Config{}}
+	loaded, err := handler.loadDAG(context.Background(), &coordinatorv1.Task{
+		Target:                     "rollout",
+		ParentDagRunName:           "rollout",
+		DagRunId:                   "run-1",
+		TargetWorkerId:             "tokyo-gw",
+		BoundNode:                  "tokyo-gw",
+		NodeStep:                   "deploy",
+		WorkspaceBundleDigest:      desc.Digest,
+		WorkspaceBundleSize:        desc.Size,
+		WorkspaceBundleDagPath:     desc.DAGPath,
+		WorkspaceBundleOriginalRef: desc.OriginalRef,
+		WorkspaceBundleResolvedRef: desc.ResolvedRef,
+	})
+	require.NoError(t, err)
+	defer loaded.cleanup()
+	require.NotNil(t, loaded.workspaceSeed)
+	require.Len(t, loaded.dag.Steps, 1)
+	assert.Equal(t, "deploy", loaded.dag.Steps[0].Name)
+	assert.True(t, loaded.dag.NodeRequired)
+}
+
+// A coordinator that predates worker nodes drops a command step child's node
+// step. The worker refuses the task rather than run the parent's whole DAG.
+func TestLoadDAGRefusesLostNodeStep(t *testing.T) {
+	t.Parallel()
+
+	handler := &remoteTaskHandler{config: &config.Config{}}
+	task := &coordinatorv1.Task{
+		Target:           "rollout",
+		ParentDagRunName: "rollout",
+		TargetWorkerId:   "tokyo-gw",
+		Definition:       "steps:\n  - name: prepare\n    run: echo prepare\n  - name: deploy\n    run: echo deploy\n    nodes: web\n",
+	}
+	_, err := handler.loadDAG(context.Background(), task)
+	require.ErrorContains(t, err, "without the step it runs on a node")
+
+	// A child of another DAG, or one not sent to a named worker, loads.
+	for _, change := range []func(*coordinatorv1.Task){
+		func(task *coordinatorv1.Task) { task.ParentDagRunName = "release" },
+		func(task *coordinatorv1.Task) { task.TargetWorkerId = "" },
+	} {
+		other := proto.CloneOf(task)
+		change(other)
+		loaded, err := handler.loadDAG(context.Background(), other)
+		require.NoError(t, err)
+		loaded.cleanup()
+	}
+}
+
 func TestLoadDAGSelectsInlineTargetFromWorkspace(t *testing.T) {
 	t.Parallel()
 
@@ -2017,6 +2163,7 @@ steps:
 	var (
 		reportedMu sync.Mutex
 		finalActor string
+		finalType  ir.TriggerType
 	)
 	client.ReportStatusFunc = func(_ context.Context, req *coordinatorv1.ReportStatusRequest) (*coordinatorv1.ReportStatusResponse, error) {
 		status, err := convert.ProtoToDAGRunStatus(req.Status)
@@ -2024,6 +2171,7 @@ steps:
 		if status.Status == ir.Succeeded {
 			reportedMu.Lock()
 			finalActor = status.TriggerActor
+			finalType = status.TriggerType
 			reportedMu.Unlock()
 		}
 		return &coordinatorv1.ReportStatusResponse{Accepted: true}, nil
@@ -2052,7 +2200,7 @@ steps:
 	// Call executeDAGRun - this should succeed and log completion
 	// For top-level runs, pass empty parent and ensure root matches dagRunID
 	err := handler.executeDAGRun(th.Context, dag.DAG, remoteRun{
-		task:     &coordinatorv1.Task{DagRunId: dagRunID, TriggerActor: "alice"},
+		task:     &coordinatorv1.Task{DagRunId: dagRunID, TriggerActor: "alice", TriggerType: "manual"},
 		root:     root,
 		handlers: handlers,
 	})
@@ -2062,6 +2210,7 @@ steps:
 	reportedMu.Lock()
 	defer reportedMu.Unlock()
 	require.Equal(t, "alice", finalActor)
+	require.Equal(t, ir.TriggerTypeManual, finalType)
 }
 
 func TestRemoteRunReporter_FinalizesSchedulerLogByClosingLiveWriterOnce(t *testing.T) {
@@ -2744,6 +2893,86 @@ steps:
 	require.NoError(t, err)
 	require.True(t, terminalStatusSeen)
 	require.Equal(t, 1, terminalStatusReports)
+}
+
+// The terminal status releases the attempt lease, so the coordinator rejects
+// any scheduler log chunk a dispatched sub-DAG run sends after it.
+func TestExecuteDAGRun_SubDAGLogFinalization(t *testing.T) {
+	th := test.Setup(t)
+
+	dag := th.DAG(t, `name: worker-dispatched-child
+steps:
+  - name: child-step
+    run: echo child
+`)
+
+	isScheduler := func(chunk *coordinatorv1.LogChunk) bool {
+		return chunk.StreamType == coordinatorv1.LogStreamType_LOG_STREAM_TYPE_SCHEDULER
+	}
+
+	var (
+		streamsMu            sync.Mutex
+		streams              []*mockStreamLogsClient
+		terminalStatusSeen   bool
+		schedulerAtTerminal  int
+		schedulerFinalBefore bool
+	)
+
+	client := newMockRemoteCoordinatorClient()
+	client.StreamLogsFunc = func(ctx context.Context) (coordinatorv1.CoordinatorService_StreamLogsClient, error) {
+		stream := newMockStreamLogsClient()
+		stream.ctx = ctx
+
+		streamsMu.Lock()
+		streams = append(streams, stream)
+		streamsMu.Unlock()
+
+		return stream, nil
+	}
+
+	childRunID := "run-dispatched-child"
+	root := ir.NewDAGRunRef("worker-parent", "run-dispatched-parent")
+	client.ReportStatusFunc = func(_ context.Context, req *coordinatorv1.ReportStatusRequest) (*coordinatorv1.ReportStatusResponse, error) {
+		status, err := convert.ProtoToDAGRunStatus(req.Status)
+		require.NoError(t, err)
+		if status.Status != ir.Succeeded {
+			return &coordinatorv1.ReportStatusResponse{Accepted: true}, nil
+		}
+
+		streamsMu.Lock()
+		defer streamsMu.Unlock()
+		terminalStatusSeen = true
+		schedulerAtTerminal = countLogChunks(streams, isScheduler)
+		schedulerFinalBefore = hasSchedulerFinalChunk(streams, childRunID, dag.Name, status.AttemptID, root)
+
+		return &coordinatorv1.ReportStatusResponse{Accepted: true}, nil
+	}
+
+	handler := &remoteTaskHandler{
+		workerID:          "integration-test-worker",
+		coordinatorClient: client,
+		dagRepository:     th.DAGRepository,
+		dagRunMgr:         th.DAGRunMgr,
+		serviceRegistry:   th.ServiceRegistry,
+		peerConfig:        config.Peer{Insecure: true},
+		config:            th.Config,
+	}
+
+	run := remoteRun{
+		task:   &coordinatorv1.Task{DagRunId: childRunID, AttemptId: "attempt-dispatched-child"},
+		root:   root,
+		parent: root,
+	}
+	run.handlers = handler.createRemoteHandlers(run, dag.Name)
+
+	err := handler.executeDAGRun(th.Context, dag.DAG, run)
+	require.NoError(t, err)
+
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	require.True(t, terminalStatusSeen)
+	require.True(t, schedulerFinalBefore, "scheduler log should be finalized before terminal status is reported")
+	require.Equal(t, schedulerAtTerminal, countLogChunks(streams, isScheduler), "no scheduler log chunk may follow the terminal status")
 }
 
 func TestExecuteDAGRun_DispatchesRemoteSubDAGThroughCoordinatorClient(t *testing.T) {

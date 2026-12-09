@@ -27,6 +27,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
+	"github.com/dagucloud/dagu/v2/internal/project"
 	"github.com/dagucloud/dagu/v2/internal/service/scheduler"
 	"github.com/dagucloud/dagu/v2/internal/test"
 	"github.com/dagucloud/dagu/v2/internal/testutil"
@@ -57,7 +58,8 @@ func dagRunEventuallyTimeout(base time.Duration) time.Duration {
 	if runtime.GOOS == "windows" {
 		return base * 24
 	}
-	return base
+	// A loaded CI host can stall a single command for over ten seconds.
+	return max(base, 30*time.Second)
 }
 
 func dagRunSyncTimeoutSeconds() int {
@@ -101,16 +103,37 @@ func waitForDAGRunStatus(
 
 	dag := &ir.DAG{Name: dagName}
 	var status *ir.DAGRunStatus
-	require.Eventually(t, func() bool {
+	var readErr error
+	if !assert.Eventually(t, func() bool {
 		current, err := server.DAGRunMgr.GetCurrentStatus(server.Context, dag, dagRunID)
 		if err != nil || current == nil {
+			readErr = err
 			return false
 		}
 		status = current
 		return predicate(current)
-	}, dagRunEventuallyTimeout(timeout), 200*time.Millisecond)
+	}, dagRunEventuallyTimeout(timeout), 200*time.Millisecond) {
+		t.Fatalf("run %s of %s did not reach the expected status: %s", dagRunID, dagName, describeRun(status, readErr))
+	}
 
 	return status
+}
+
+// describeRun tells where a run stopped, for a failed wait: its status, its
+// error, and the end of its log, or why no status could be read.
+func describeRun(status *ir.DAGRunStatus, readErr error) string {
+	if status == nil {
+		return fmt.Sprintf("no status (%v)", readErr)
+	}
+	text := fmt.Sprintf("status %s, error %q", status.Status, status.Error)
+	if data, err := os.ReadFile(status.Log); err == nil {
+		const tail = 4096
+		if len(data) > tail {
+			data = data[len(data)-tail:]
+		}
+		text += "\nlog:\n" + string(data)
+	}
+	return text
 }
 
 func waitForStoredDAGRunStatus(
@@ -124,12 +147,14 @@ func waitForStoredDAGRunStatus(
 	t.Helper()
 
 	ref := ir.NewDAGRunRef(dagName, dagRunID)
+	paths, err := server.Config.ProjectPaths(project.DefaultName)
+	require.NoError(t, err)
 	var status *ir.DAGRunStatus
 	require.Eventually(t, func() bool {
 		// Create the repository inside the poll so attempt discovery can observe a
 		// retry/resume attempt created after polling starts.
 		repository := testutil.NewFileDAGRunRepository(
-			server.Config.Paths.DAGRunsDir,
+			paths.DAGRunsDir,
 			persis.DAGRunRepositoryOptions{
 				LatestStatusToday: server.Config.Server.LatestStatusToday,
 				Location:          server.Config.Core.Location,
@@ -308,6 +333,38 @@ func TestGetDAGRunSpec(t *testing.T) {
 	_ = server.Client().Get(
 		fmt.Sprintf("/api/v1/dag-runs/%s/%s/spec", "non_existent_dag", dagRunID),
 	).ExpectStatus(http.StatusNotFound).Send(t)
+}
+
+// A spec without a type key runs with the base config's type. The response
+// carries that type, since the spec text alone does not show it.
+func TestGetDAGRunSpecBaseType(t *testing.T) {
+	server := test.SetupServer(t)
+	require.NoError(t, os.WriteFile(server.Config.Paths.BaseConfig, []byte("type: chain\n"), 0o600))
+	const dagName = "spec_base_type_dag"
+	const dagRunID = "spec-base-type-run"
+
+	dagSpec := `steps:
+  - id: first
+    run: echo first
+  - id: second
+    run: echo second`
+
+	_ = server.Client().Post("/api/v1/dags", api.CreateNewDAGJSONRequestBody{
+		Name: dagName,
+		Spec: &dagSpec,
+	}).ExpectStatus(http.StatusCreated).Send(t)
+
+	dag, err := server.DAGRepository.GetDetails(server.Context, dagName, persis.DAGLoadOptions{})
+	require.NoError(t, err)
+	seedLatestDAGRunStatus(t, server, dag, dagRunID, ir.Succeeded, seedDAGRunStatusOptions{})
+
+	var specBody api.GetDAGRunSpec200JSONResponse
+	server.Client().Get(
+		fmt.Sprintf("/api/v1/dag-runs/%s/%s/spec", dagName, dagRunID),
+	).ExpectStatus(http.StatusOK).Send(t).Unmarshal(t, &specBody)
+	require.NotContains(t, specBody.Spec, "type:")
+	require.NotNil(t, specBody.Type)
+	require.Equal(t, api.DAGTypeChain, *specBody.Type)
 }
 
 func TestLogPageLimits(t *testing.T) {
@@ -2434,6 +2491,66 @@ steps:
 	require.Contains(t, rescheduledStatus.ParamsList, "MESSAGE=hello world")
 }
 
+// The current file gives its own DAG name, which is not the name of a run
+// started with --name: a new run takes the override, else the name of its run.
+func TestRescheduleCurrentDAGFileName(t *testing.T) {
+	const (
+		dagName = "reschedule_current_file_name"
+		runName = dagName + "_run"
+	)
+	override := dagName + "_override"
+	server := test.SetupServer(t, test.WithConfigMutator(func(cfg *config.Config) {
+		cfg.Queues.Enabled = true
+		cfg.Queues.Config = []config.QueueConfig{{Name: dagName, MaxActiveRuns: 1}}
+	}))
+
+	spec := fmt.Sprintf("queue: %s\nsteps:\n  - name: main\n    run: echo done", dagName)
+	server.Client().Post("/api/v1/dags", api.CreateNewDAGJSONRequestBody{
+		Name: dagName,
+		Spec: &spec,
+	}).ExpectStatus(http.StatusCreated).Send(t)
+
+	name := runName
+	var started api.ExecuteDAG200JSONResponse
+	server.Client().Post(
+		fmt.Sprintf("/api/v1/dags/%s/start", dagName),
+		api.ExecuteDAGJSONRequestBody{DagName: &name},
+	).ExpectStatus(http.StatusOK).Send(t).Unmarshal(t, &started)
+	waitForStoredDAGRunStatus(t, server, runName, started.DagRunId, 10*time.Second, func(status *ir.DAGRunStatus) bool {
+		return status.Status == ir.Succeeded
+	})
+
+	tests := []struct {
+		name         string
+		dagName      *string
+		wantRunNamed string
+	}{
+		{name: "keeps the name of the run", wantRunNamed: runName},
+		{name: "takes the override", dagName: &override, wantRunNamed: override},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			useCurrentDagFile := true
+			var rescheduled api.RescheduleDAGRun200JSONResponse
+			server.Client().Post(
+				fmt.Sprintf("/api/v1/dag-runs/%s/%s/reschedule", runName, started.DagRunId),
+				api.RescheduleDAGRunJSONRequestBody{DagName: tt.dagName, UseCurrentDagFile: &useCurrentDagFile},
+			).ExpectStatus(http.StatusOK).Send(t).Unmarshal(t, &rescheduled)
+
+			server.Client().Get(
+				fmt.Sprintf("/api/v1/dag-runs/%s/%s", tt.wantRunNamed, rescheduled.DagRunId),
+			).ExpectStatus(http.StatusOK).Send(t)
+
+			// The queue rebuilds the stored DAG: the run keeps the name when it runs.
+			test.ProcessQueuedInlineRun(t, server, dagName)
+			waitForStoredDAGRunStatus(t, server, tt.wantRunNamed, rescheduled.DagRunId, 10*time.Second, func(status *ir.DAGRunStatus) bool {
+				return status.Status == ir.Succeeded
+			})
+		})
+	}
+}
+
 func TestRescheduleDAGRunRequiresQueuesEnabled(t *testing.T) {
 	server := test.SetupServer(t, test.WithConfigMutator(func(cfg *config.Config) {
 		cfg.Queues.Enabled = false
@@ -2516,6 +2633,38 @@ steps:
 	require.Equal(t, ir.TriggerTypeRetry, status.TriggerType)
 	require.Equal(t, "prod", status.ProfileName)
 	require.Equal(t, "alice", status.TriggerActor)
+}
+
+func TestRetryDAGRunRefusesRetryDisabledRun(t *testing.T) {
+	server := test.SetupServer(t)
+	dag := server.DAG(t, `
+name: retry_disabled_dag
+steps:
+  - name: main
+    run: echo hi
+`)
+	seedLatestDAGRunStatus(t, server, dag.DAG, "task-run", ir.Failed, seedDAGRunStatusOptions{
+		errorText:     "failed",
+		retryDisabled: true,
+	})
+
+	stepName := "main"
+	for _, body := range []api.RetryDAGRunJSONRequestBody{
+		{DagRunId: "task-run"},
+		{DagRunId: "task-run", StepName: &stepName},
+	} {
+		server.Client().Post(
+			fmt.Sprintf("/api/v1/dag-runs/%s/%s/retry", dag.Name, "task-run"),
+			body,
+		).ExpectStatus(http.StatusConflict).Send(t)
+	}
+
+	attempt, err := server.DAGRunRepository.FindAttempt(server.Context, ir.NewDAGRunRef(dag.Name, "task-run"))
+	require.NoError(t, err)
+	status, err := attempt.ReadStatus(server.Context)
+	require.NoError(t, err)
+	require.Equal(t, ir.Failed, status.Status)
+	require.True(t, status.RetryDisabled)
 }
 
 func TestGetSubDAGRunsIncludesTopLevelDagEnqueueRun(t *testing.T) {
@@ -3082,6 +3231,7 @@ type seedDAGRunStatusOptions struct {
 	paramsList     []string
 	profileName    string
 	triggerActor   string
+	retryDisabled  bool
 	nodeStatuses   map[string]ir.NodeStatus
 	subRuns        map[string][]ir.SubDAGRun
 }
@@ -3114,6 +3264,9 @@ func seedLatestDAGRunStatus(
 	}
 	if opts.profileName != "" {
 		statusOptions = append(statusOptions, ir.WithRuntimeProfile(opts.profileName, "", nil))
+	}
+	if opts.retryDisabled {
+		statusOptions = append(statusOptions, ir.WithRetryDisabled(true))
 	}
 	if opts.triggerActor != "" {
 		statusOptions = append(statusOptions, ir.WithTriggerActor(opts.triggerActor))
@@ -3469,6 +3622,15 @@ steps:
 	requireFilterEventually("nonexistent", nil, []string{"label_filter_prod", "label_filter_dev", "label_filter_test"})
 	requireFilterEventually("test", []string{"label_filter_test"}, []string{"label_filter_prod", "label_filter_dev"})
 	requireFilterEventually("CRITICAL", []string{"label_filter_prod", "label_filter_dev"}, []string{"label_filter_test"})
+	requireFilterEventually("critical,!dev", []string{"label_filter_prod"}, []string{"label_filter_dev", "label_filter_test"})
+
+	// A malformed term is rejected instead of silently matching nothing.
+	resp := server.Client().Get("/api/v1/dag-runs?labels=critical,env%3D%3Dprod").
+		ExpectStatus(http.StatusBadRequest).Send(t)
+	var errResp api.Error
+	resp.Unmarshal(t, &errResp)
+	require.Equal(t, api.ErrorCodeBadRequest, errResp.Code)
+	require.Contains(t, errResp.Message, `invalid label filter "env==prod"`)
 }
 
 func TestListDAGRunsFilterByPartialName(t *testing.T) {

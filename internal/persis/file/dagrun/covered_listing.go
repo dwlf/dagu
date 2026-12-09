@@ -4,6 +4,7 @@
 package dagrun
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -117,4 +118,21 @@ func readCoveredStatus(ctx context.Context, path string) (*ir.DAGRunStatus, erro
 			return nil, err
 		}
 	}
+}
+
+// readLineFrom reads one line starting at offset and returns it without its
+// newline, the offset after it, and io.EOF when the line has no newline.
+func readLineFrom(f *os.File, offset int64) ([]byte, int64, error) {
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil, offset, err
+	}
+	line, err := bufio.NewReader(f).ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, offset, err
+	}
+	next := offset + int64(len(line))
+	if len(line) > 0 && line[len(line)-1] == '\n' {
+		line = line[:len(line)-1]
+	}
+	return line, next, err
 }

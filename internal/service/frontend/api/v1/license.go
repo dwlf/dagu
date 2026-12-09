@@ -33,10 +33,10 @@ func toLicenseStatusResponse(status license.Status) api.LicenseStatusResponse {
 	return api.LicenseStatusResponse{
 		Valid:        status.Valid,
 		Plan:         status.Plan,
-		Expiry:       stringutil.FormatTime(status.Expiry),
+		Expiry:       stringutil.FormatTimeSeconds(status.Expiry),
 		Features:     status.Features,
 		GracePeriod:  status.GracePeriod,
-		GraceEndsAt:  stringutil.FormatTime(status.GraceEndsAt),
+		GraceEndsAt:  stringutil.FormatTimeSeconds(status.GraceEndsAt),
 		Community:    status.Community,
 		Source:       publicLicenseSource(status.Source),
 		WarningCode:  status.WarningCode,
@@ -47,7 +47,7 @@ func toLicenseStatusResponse(status license.Status) api.LicenseStatusResponse {
 		Workspace:    ptrOf(status.Workspace),
 		ConnectedVia: ptrOf(api.LicenseStatusResponseConnectedVia(status.ConnectedVia)),
 		ServerId:     ptrOf(status.ServerID),
-		LastCheckIn:  ptrOf(stringutil.FormatTime(status.LastCheckIn)),
+		LastCheckIn:  ptrOf(stringutil.FormatTimeSeconds(status.LastCheckIn)),
 		ConsoleUrl:   ptrOf(status.ConsoleURL),
 	}
 }
@@ -158,7 +158,8 @@ func (a *API) DeactivateLicense(ctx context.Context, _ api.DeactivateLicenseRequ
 
 // StartLicenseConnect starts, or resumes, a request to connect this server to
 // Dagu Console. A report level in the request chooses what this server
-// reports once connected, unless configuration fixes it.
+// reports once connected, and a remote access level how far MCP calls through
+// Dagu Cloud may go once connected, unless configuration fixes either.
 func (a *API) StartLicenseConnect(ctx context.Context, request api.StartLicenseConnectRequestObject) (api.StartLicenseConnectResponseObject, error) {
 	if err := a.requireLicenseManagement(ctx); err != nil {
 		return nil, err
@@ -169,6 +170,13 @@ func (a *API) StartLicenseConnect(ctx context.Context, request api.StartLicenseC
 		if !knownReportLevel(report) {
 			return nil, unknownReportLevelError("report")
 		}
+	}
+	var remoteAccess *config.RemoteAccessLevel
+	if request.Body != nil && request.Body.RemoteAccess != nil {
+		if !request.Body.RemoteAccess.Valid() {
+			return nil, unknownRemoteAccessLevelError("remoteAccess")
+		}
+		remoteAccess = new(config.RemoteAccessLevel(*request.Body.RemoteAccess))
 	}
 
 	status, err := a.licenseManager.Connect()
@@ -182,6 +190,11 @@ func (a *API) StartLicenseConnect(ctx context.Context, request api.StartLicenseC
 	if report != "" && a.cloudReport != nil {
 		// The configured level applies whatever the request chose.
 		if err := a.setReportLevel(ctx, report); err != nil && !errors.Is(err, cloudreport.ErrLevelConfigured) {
+			return nil, internalError(err)
+		}
+	}
+	if remoteAccess != nil && a.cloudAccess != nil {
+		if err := a.chooseRemoteAccessLevel(ctx, *remoteAccess); err != nil {
 			return nil, internalError(err)
 		}
 	}
@@ -373,7 +386,7 @@ func (a *API) setReportLevel(ctx context.Context, level config.ReportLevel) erro
 
 func knownReportLevel(level config.ReportLevel) bool {
 	switch level {
-	case config.ReportOff, config.ReportHealth, config.ReportRuns:
+	case config.ReportOff, config.ReportHealth, config.ReportRuns, config.ReportErrors:
 		return true
 	}
 	return false
@@ -384,7 +397,7 @@ func knownReportLevel(level config.ReportLevel) bool {
 func unknownReportLevelError(field string) error {
 	return &Error{
 		Code:       api.ErrorCodeBadRequest,
-		Message:    field + " must be one of: off, health, runs",
+		Message:    field + " must be one of: off, health, runs, errors",
 		HTTPStatus: http.StatusBadRequest,
 	}
 }
@@ -426,16 +439,20 @@ func (a *API) licenseMonitoring(ctx context.Context) (api.LicenseMonitoring, err
 	}
 	monitoring := api.LicenseMonitoring{
 		Level:           api.LicenseMonitoringLevel(status.Level),
+		AuditLevel:      api.LicenseAuditLevelOff,
 		Configured:      status.Configured,
 		Chosen:          status.Chosen,
 		NoticeDismissed: status.NoticeDismissed,
 	}
 	if !status.LastReportAt.IsZero() {
-		monitoring.LastReportAt = ptrOf(stringutil.FormatTime(status.LastReportAt))
+		monitoring.LastReportAt = ptrOf(stringutil.FormatTimeSeconds(status.LastReportAt))
 		monitoring.LastReport = ptrOf(string(status.LastReport))
 	}
 	if !status.RunsPausedUntil.IsZero() {
 		monitoring.RunsPausedUntil = ptrOf(status.RunsPausedUntil)
+	}
+	if a.config != nil && a.config.Cloud.Audit != "" {
+		monitoring.AuditLevel = api.LicenseAuditLevel(a.config.Cloud.Audit)
 	}
 	return monitoring, nil
 }
@@ -445,32 +462,7 @@ func toLicenseConnectStatus(status license.ConnectStatus) api.LicenseConnectStat
 		State:      api.LicenseConnectStatusState(status.State),
 		ConnectUrl: ptrOf(status.URL),
 		Code:       ptrOf(status.Code),
-		ExpiresAt:  ptrOf(stringutil.FormatTime(status.ExpiresAt)),
+		ExpiresAt:  ptrOf(stringutil.FormatTimeSeconds(status.ExpiresAt)),
 		Error:      ptrOf(status.Error),
-	}
-}
-
-// licenseProxyAuthorization requires an administrator before a license
-// request is forwarded to a remote node, which would otherwise run it with
-// the node's own stored credentials. Reading the license status stays open
-// to every signed-in user, as it is locally.
-func (a *API) licenseProxyAuthorization(apiBasePath string) func(http.Handler) http.Handler {
-	licensePath := strings.TrimRight(apiBasePath, "/") + "/license/"
-	statusPath := licensePath + "status"
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			remoteNode := r.URL.Query().Get("remoteNode")
-			if remoteNode == "" || remoteNode == "local" ||
-				!strings.HasPrefix(r.URL.Path, licensePath) ||
-				(r.Method == http.MethodGet && r.URL.Path == statusPath) {
-				next.ServeHTTP(w, r)
-				return
-			}
-			if err := a.requireAdmin(r.Context()); err != nil {
-				WriteErrorResponse(w, err)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
 	}
 }

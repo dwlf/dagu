@@ -15,6 +15,7 @@ import (
 	"time"
 
 	daguapi "github.com/dagucloud/dagu/v2/api/v1"
+	"github.com/dagucloud/dagu/v2/internal/audit"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
@@ -33,6 +34,10 @@ const (
 
 	defaultRunWatchPollInterval = 2 * time.Second
 	defaultRunWatchMaxErrors    = 30
+
+	// sessionlessRevision is the first MCP protocol revision whose requests
+	// carry everything a call needs, so its clients keep no session.
+	sessionlessRevision = "2026-07-28"
 )
 
 // Service owns the Dagu MCP server and the small amount of state needed for
@@ -47,6 +52,15 @@ type Service struct {
 
 	watchPollInterval time.Duration
 	watchMaxErrors    int
+
+	// remote is set on the server that takes calls from Dagu Cloud.
+	remote *remoteCalls
+}
+
+// remoteCalls is what the server that takes calls from Dagu Cloud checks.
+type remoteCalls struct {
+	// approvals reports whether calls may decide steps waiting for a person.
+	approvals func(context.Context) bool
 }
 
 type resourceWatcher struct {
@@ -56,36 +70,108 @@ type resourceWatcher struct {
 }
 
 // NewHTTPHandler returns a Streamable HTTP MCP handler backed by the Dagu API.
-// Open event streams carry periodic SSE comments so proxies keep them open.
+// Clients on protocol revision 2026-07-28 or later are served without a
+// session; clients on earlier revisions initialize one. Open event streams
+// carry periodic SSE comments so proxies keep them open.
 func NewHTTPHandler(api *frontendapi.API) http.Handler {
-	server := NewServer(api)
-	return withSSEHeartbeat(newStreamableHandler(server), sseHeartbeatInterval)
+	return newHTTPHandler(NewServer(api), sseHeartbeatInterval)
 }
 
-// newStreamableHandler serves server over Streamable HTTP. Replies to POST are
-// plain JSON, so server-initiated messages use the standalone event stream.
-func newStreamableHandler(server *mcpsdk.Server) http.Handler {
+// newHTTPHandler serves server to clients of every protocol revision and
+// writes an SSE comment on open event streams every heartbeat.
+func newHTTPHandler(server *mcpsdk.Server, heartbeat time.Duration) http.Handler {
+	sessions := newSessionHandler(server)
+	sessionless := newSessionlessHandler(server)
+	return withSSEHeartbeat(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Every request of a sessionless revision names it in this header. A
+		// session client sends none on initialize and then names the earlier
+		// revision its session negotiated.
+		if r.Header.Get("Mcp-Protocol-Version") >= sessionlessRevision {
+			sessionless.ServeHTTP(w, r)
+			return
+		}
+		sessions.ServeHTTP(w, r)
+	}), heartbeat)
+}
+
+// newSessionHandler serves server to clients that initialize a session.
+// Replies to POST are plain JSON, so server-initiated messages use the
+// standalone event stream.
+func newSessionHandler(server *mcpsdk.Server) http.Handler {
 	return mcpsdk.NewStreamableHTTPHandler(
 		func(*http.Request) *mcpsdk.Server { return server },
 		&mcpsdk.StreamableHTTPOptions{JSONResponse: true},
 	)
 }
 
+// newSessionlessHandler serves server to requests that each stand alone. A
+// call ends when its request ends.
+func newSessionlessHandler(server *mcpsdk.Server) http.Handler {
+	return mcpsdk.NewStreamableHTTPHandler(
+		func(*http.Request) *mcpsdk.Server { return server },
+		&mcpsdk.StreamableHTTPOptions{Stateless: true, JSONResponse: true, PropagateRequestCancellation: true},
+	)
+}
+
+// NewCloudHandler returns the stateless MCP handler for the calls Dagu Cloud
+// carries to this server. It offers no resource subscriptions. It decides a
+// step waiting for a person only while approvals reports true, and only for
+// the attempt the call names.
+func NewCloudHandler(api *frontendapi.API, approvals func(context.Context) bool) http.Handler {
+	return newCloudHandler(newServer(api, &remoteCalls{approvals: approvals}))
+}
+
+// newCloudHandler serves server to calls from Dagu Cloud, each in a session
+// of its own, and ends the work of a call when its request ends.
+func newCloudHandler(server *mcpsdk.Server) http.Handler {
+	server.AddReceivingMiddleware(endWithRequest)
+	handler := newSessionlessHandler(server)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := audit.WithSourceContext(r.Context(), ensureMCPSourceContext(r.Context()))
+		ctx = context.WithValue(ctx, requestContextKey{}, r.Context())
+		handler.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// requestContextKey carries the context of the HTTP request a call came in.
+type requestContextKey struct{}
+
+// endWithRequest cancels a method's context when the request it came in ends.
+// The SDK does this itself only for protocol versions from 2026-07-28, and
+// turning remote access off must end the calls in flight whatever version a
+// call uses.
+func endWithRequest(next mcpsdk.MethodHandler) mcpsdk.MethodHandler {
+	return func(ctx context.Context, method string, req mcpsdk.Request) (mcpsdk.Result, error) {
+		request, ok := ctx.Value(requestContextKey{}).(context.Context)
+		if !ok {
+			return next(ctx, method, req)
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(request, cancel)
+		defer stop()
+		return next(ctx, method, req)
+	}
+}
+
 // NewServer builds the MCP server used by the Streamable HTTP transport.
 func NewServer(api *frontendapi.API) *mcpsdk.Server {
+	return newServer(api, nil)
+}
+
+func newServer(api *frontendapi.API, remote *remoteCalls) *mcpsdk.Server {
 	svc := &Service{
 		api:               api,
 		watchers:          make(map[string]*resourceWatcher),
 		watchPollInterval: defaultRunWatchPollInterval,
 		watchMaxErrors:    defaultRunWatchMaxErrors,
+		remote:            remote,
 	}
-	server := mcpsdk.NewServer(&mcpsdk.Implementation{
-		Name:    "dagu",
-		Version: config.Version,
-	}, &mcpsdk.ServerOptions{
+	options := &mcpsdk.ServerOptions{
 		Capabilities: &mcpsdk.ServerCapabilities{
 			Extensions: map[string]any{
 				mcpAppsExtensionURI: mcpAppsCapability(),
+				skillsExtensionID:   map[string]any{},
 			},
 			Prompts:   &mcpsdk.PromptCapabilities{},
 			Resources: &mcpsdk.ResourceCapabilities{Subscribe: true},
@@ -94,12 +180,25 @@ func NewServer(api *frontendapi.API) *mcpsdk.Server {
 		Instructions:       instructions,
 		SubscribeHandler:   svc.subscribe,
 		UnsubscribeHandler: svc.unsubscribe,
-	})
+	}
+	if remote != nil {
+		// A stateless call ends with its response, so nothing could carry
+		// an update.
+		options.Capabilities.Resources = &mcpsdk.ResourceCapabilities{}
+		options.SubscribeHandler, options.UnsubscribeHandler = nil, nil
+	}
+	server := mcpsdk.NewServer(&mcpsdk.Implementation{
+		Name:    "dagu",
+		Version: config.Version,
+	}, options)
 	svc.server = server
 
 	registerTools(server, svc)
 	registerResources(server, svc)
 	registerPrompts(server)
+	if err := registerSkills(server, bundledSkills()); err != nil {
+		panic(err)
+	}
 
 	return server
 }
@@ -125,7 +224,7 @@ func registerTools(server *mcpsdk.Server, svc *Service) {
 		Meta:        runInspectorToolMeta(),
 		Name:        toolRead,
 		Title:       "Read Dagu state",
-		Description: "Read DAG specs and default profiles, workspace-aware Wiki pages, DAG-run details, logs, list views, and Dagu MCP reference resources.",
+		Description: "Read DAG specs and default profiles, workspace-aware Wiki pages, DAG-run details, logs, list views, node inventories, and Dagu MCP reference resources.",
 		InputSchema: readToolInputSchema(),
 		Annotations: &mcpsdk.ToolAnnotations{
 			OpenWorldHint: falsePtr,
@@ -149,13 +248,13 @@ func registerTools(server *mcpsdk.Server, svc *Service) {
 	server.AddTool(&mcpsdk.Tool{
 		Meta:        runInspectorToolMeta(),
 		Name:        toolExecute,
-		Title:       "Execute, enqueue, retry, or stop DAG-runs",
-		Description: "Run control entry point. action=start or enqueue launches a DAG or inline spec; action=retry retries a DAG-run; action=stop terminates a DAG-run. Set wait=true to wait for the run result.",
+		Title:       "Execute DAG-runs and decide waiting steps",
+		Description: "Run control entry point. action=start or enqueue launches a DAG or inline spec; action=retry retries a DAG-run; action=stop terminates a DAG-run. When dagu_read target=run shows a step waiting for a person (approval or humanTask), action=approve, reject, or push_back decides that step; pass the run's attemptId from that read so a decision based on a stale read is refused. Set wait=true to wait for the run result.",
 		InputSchema: executeToolInputSchema(),
 		Annotations: &mcpsdk.ToolAnnotations{
 			DestructiveHint: truePtr,
 			OpenWorldHint:   falsePtr,
-			Title:           "Execute, enqueue, retry, or stop DAG-runs",
+			Title:           "Execute DAG-runs and decide waiting steps",
 		},
 	}, svc.executeTool)
 }
@@ -544,109 +643,121 @@ func (svc *Service) deleteDAG(ctx context.Context, name string) error {
 	}
 }
 
-func (svc *Service) startDAG(ctx context.Context, targetType string, input executeInput) (string, error) {
+func (svc *Service) startDAG(ctx context.Context, targetType string, input executeInput) (string, []string, error) {
 	body := executeBody(input)
 	switch targetType {
 	case "dag":
 		if err := requireName(input.Name); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		resp, err := svc.api.ExecuteDAG(ctx, daguapi.ExecuteDAGRequestObject{
 			FileName: daguapi.DAGFileName(input.Name),
 			Body:     body,
 		})
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		switch r := resp.(type) {
 		case daguapi.ExecuteDAG200JSONResponse:
-			return string(r.DagRunId), nil
+			return string(r.DagRunId), derefWarnings(r.Warnings), nil
 		case *daguapi.ExecuteDAG200JSONResponse:
-			return string(r.DagRunId), nil
+			return string(r.DagRunId), derefWarnings(r.Warnings), nil
 		default:
-			return "", fmt.Errorf("unexpected execute DAG response %T", resp)
+			return "", nil, fmt.Errorf("unexpected execute DAG response %T", resp)
 		}
 	case "inline_spec":
 		if strings.TrimSpace(input.Spec) == "" {
-			return "", errors.New("spec is required for inline_spec target")
+			return "", nil, errors.New("spec is required for inline_spec target")
 		}
 		inlineBody := &daguapi.ExecuteDAGRunFromSpecJSONRequestBody{
-			DagRunId:  body.DagRunId,
-			Labels:    body.Labels,
-			Name:      stringPtr(input.Name),
-			NoReuse:   body.NoReuse,
-			Params:    body.Params,
-			Singleton: body.Singleton,
-			Spec:      input.Spec,
+			DagRunId:    body.DagRunId,
+			Labels:      body.Labels,
+			Name:        stringPtr(input.Name),
+			NoReuse:     body.NoReuse,
+			Params:      body.Params,
+			Profile:     body.Profile,
+			Singleton:   body.Singleton,
+			Spec:        input.Spec,
+			TargetNodes: body.TargetNodes,
 		}
 		resp, err := svc.api.ExecuteDAGRunFromSpec(ctx, daguapi.ExecuteDAGRunFromSpecRequestObject{Body: inlineBody})
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		switch r := resp.(type) {
 		case daguapi.ExecuteDAGRunFromSpec200JSONResponse:
-			return string(r.DagRunId), nil
+			return string(r.DagRunId), nil, nil
 		case *daguapi.ExecuteDAGRunFromSpec200JSONResponse:
-			return string(r.DagRunId), nil
+			return string(r.DagRunId), nil, nil
 		default:
-			return "", fmt.Errorf("unexpected execute inline DAG response %T", resp)
+			return "", nil, fmt.Errorf("unexpected execute inline DAG response %T", resp)
 		}
 	default:
-		return "", fmt.Errorf("unsupported start targetType %q", targetType)
+		return "", nil, fmt.Errorf("unsupported start targetType %q", targetType)
 	}
 }
 
-func (svc *Service) enqueueDAG(ctx context.Context, targetType string, input executeInput) (string, error) {
+func (svc *Service) enqueueDAG(ctx context.Context, targetType string, input executeInput) (string, []string, error) {
 	body := enqueueBody(input)
 	switch targetType {
 	case "dag":
 		if err := requireName(input.Name); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		resp, err := svc.api.EnqueueDAGDAGRun(ctx, daguapi.EnqueueDAGDAGRunRequestObject{
 			FileName: daguapi.DAGFileName(input.Name),
 			Body:     body,
 		})
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		switch r := resp.(type) {
 		case daguapi.EnqueueDAGDAGRun200JSONResponse:
-			return string(r.DagRunId), nil
+			return string(r.DagRunId), derefWarnings(r.Warnings), nil
 		case *daguapi.EnqueueDAGDAGRun200JSONResponse:
-			return string(r.DagRunId), nil
+			return string(r.DagRunId), derefWarnings(r.Warnings), nil
 		default:
-			return "", fmt.Errorf("unexpected enqueue DAG response %T", resp)
+			return "", nil, fmt.Errorf("unexpected enqueue DAG response %T", resp)
 		}
 	case "inline_spec":
 		if strings.TrimSpace(input.Spec) == "" {
-			return "", errors.New("spec is required for inline_spec target")
+			return "", nil, errors.New("spec is required for inline_spec target")
 		}
 		inlineBody := &daguapi.EnqueueDAGRunFromSpecJSONRequestBody{
-			DagRunId:  body.DagRunId,
-			Labels:    body.Labels,
-			Name:      stringPtr(input.Name),
-			NoReuse:   body.NoReuse,
-			Params:    body.Params,
-			Queue:     body.Queue,
-			Singleton: body.Singleton,
-			Spec:      input.Spec,
+			DagRunId:    body.DagRunId,
+			Labels:      body.Labels,
+			Name:        stringPtr(input.Name),
+			NoReuse:     body.NoReuse,
+			Params:      body.Params,
+			Profile:     body.Profile,
+			Queue:       body.Queue,
+			Singleton:   body.Singleton,
+			Spec:        input.Spec,
+			TargetNodes: body.TargetNodes,
 		}
 		resp, err := svc.api.EnqueueDAGRunFromSpec(ctx, daguapi.EnqueueDAGRunFromSpecRequestObject{Body: inlineBody})
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		switch r := resp.(type) {
 		case daguapi.EnqueueDAGRunFromSpec200JSONResponse:
-			return string(r.DagRunId), nil
+			return string(r.DagRunId), nil, nil
 		case *daguapi.EnqueueDAGRunFromSpec200JSONResponse:
-			return string(r.DagRunId), nil
+			return string(r.DagRunId), nil, nil
 		default:
-			return "", fmt.Errorf("unexpected enqueue inline DAG response %T", resp)
+			return "", nil, fmt.Errorf("unexpected enqueue inline DAG response %T", resp)
 		}
 	default:
-		return "", fmt.Errorf("unsupported enqueue targetType %q", targetType)
+		return "", nil, fmt.Errorf("unsupported enqueue targetType %q", targetType)
 	}
+}
+
+// derefWarnings returns the warnings of a launch response.
+func derefWarnings(warnings *[]string) []string {
+	if warnings == nil {
+		return nil
+	}
+	return *warnings
 }
 
 func (svc *Service) retryDAGRun(ctx context.Context, input executeInput) error {
@@ -706,9 +817,17 @@ func executeBody(input executeInput) *daguapi.ExecuteDAGJSONRequestBody {
 	if input.NoReuse {
 		body.NoReuse = &input.NoReuse
 	}
+	if input.ScheduleTime != "" {
+		body.ScheduleTime = &input.ScheduleTime
+	}
+	body.Profile = profileOverride(input)
 	if len(input.Labels) > 0 {
 		labels := daguapi.Labels(input.Labels)
 		body.Labels = &labels
+	}
+	if len(input.TargetNodes) > 0 {
+		nodes := daguapi.TargetNodes(input.TargetNodes)
+		body.TargetNodes = &nodes
 	}
 	return body
 }
@@ -730,11 +849,29 @@ func enqueueBody(input executeInput) *daguapi.EnqueueDAGDAGRunJSONRequestBody {
 	if input.NoReuse {
 		body.NoReuse = &input.NoReuse
 	}
+	if input.ScheduleTime != "" {
+		body.ScheduleTime = &input.ScheduleTime
+	}
+	body.Profile = profileOverride(input)
 	if len(input.Labels) > 0 {
 		labels := daguapi.Labels(input.Labels)
 		body.Labels = &labels
 	}
+	if len(input.TargetNodes) > 0 {
+		nodes := daguapi.TargetNodes(input.TargetNodes)
+		body.TargetNodes = &nodes
+	}
 	return body
+}
+
+// profileOverride returns the runtime profile selected for a launch, or nil to
+// keep the server's default profile resolution for the DAG.
+func profileOverride(input executeInput) *daguapi.RuntimeProfileOverride {
+	if input.Profile == "" {
+		return nil
+	}
+	profile := daguapi.RuntimeProfileOverride(input.Profile)
+	return &profile
 }
 
 func (svc *Service) readResourceText(ctx context.Context, rawURI string) (string, string, error) {
@@ -890,14 +1027,14 @@ func (svc *Service) readResourceText(ctx context.Context, rawURI string) (string
 			if parsed.RawQuery != "" {
 				return "", "", mcpsdk.ResourceNotFoundError(rawURI)
 			}
-			data, err = svc.api.GetSubDAGRunDetailsData(ctx, identifier+"/"+segments[3])
+			data, err = svc.runResourceData(ctx, segments[0], segments[1], segments[3])
 		case len(segments) == 3:
 			if parsed.RawQuery != "" {
 				identifier += "?" + parsed.RawQuery
 			}
 			data, err = svc.api.GetDAGRunLogsData(ctx, identifier)
 		default:
-			data, err = svc.api.GetDAGRunDetailsData(ctx, identifier)
+			data, err = svc.runResourceData(ctx, segments[0], segments[1], "")
 		}
 		if err != nil {
 			return "", "", err
@@ -913,6 +1050,16 @@ func (svc *Service) readResourceText(ctx context.Context, rawURI string) (string
 }
 
 // readForeachResource serves the foreach item resources of a run.
+// runResourceData returns the run details for a run resource, with its
+// outputs added. subRunID is empty for a root run.
+func (svc *Service) runResourceData(ctx context.Context, name, dagRunID, subRunID string) (any, error) {
+	result, err := svc.api.GetDAGRunDetailsWithOutputsData(ctx, name, dagRunID, subRunID)
+	if err != nil {
+		return nil, err
+	}
+	return withRunOutputs(result), nil
+}
+
 func (svc *Service) readForeachResource(ctx context.Context, rawURI string, resource runResource, rawQuery string) (string, string, error) {
 	if resource.queryTarget() == "" && rawQuery != "" {
 		return "", "", mcpsdk.ResourceNotFoundError(rawURI)
@@ -1123,14 +1270,7 @@ func isSubStepLogResourceSegments(segments []string) bool {
 // checkpoint is not final: the run resumes once an operator resolves its
 // waiting steps.
 func isTerminalStatus(status int) bool {
-	switch ir.Status(status) {
-	case ir.Failed, ir.Aborted, ir.Succeeded, ir.PartiallySucceeded, ir.Rejected:
-		return true
-	case ir.NotStarted, ir.Running, ir.Queued, ir.Waiting:
-		return false
-	default:
-		return false
-	}
+	return ir.Status(status).IsTerminal()
 }
 
 func (svc *Service) requireAPI() error {

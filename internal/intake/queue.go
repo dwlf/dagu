@@ -30,8 +30,9 @@ type QueueRequest struct {
 
 	QueueName string
 
-	// Priority is "high" or "low". Empty means low: the queue enum's zero
-	// value is high, so callers that make no choice must not pass it through.
+	// Priority is "high" or "low" and overrides queue.PriorityOf. Empty
+	// follows queue.PriorityOf. It is a string because the queue enum's zero
+	// value is high, so an unset enum field could not mean "no choice".
 	Priority string
 
 	LogBaseDir      string
@@ -43,9 +44,29 @@ type QueueRequest struct {
 	TriggerActor string
 	ParallelItem string
 	ScheduleTime string
+	// ScheduleWindow is the window the slot at ScheduleTime owns.
+	ScheduleWindow ir.ScheduleWindow
+	// Dates are the run's dates. When nil, the run resolves them as it
+	// starts.
+	Dates []ir.DateValue
+	// DefaultSlot marks ScheduleTime as the default slot of a run that
+	// named none.
+	DefaultSlot  bool
 	ProfileName  string
 	DefinitionID string
 	NoReuse      bool
+	// BackfillID names the backfill the run belongs to, which also gives
+	// the run low queue priority.
+	BackfillID string
+	// TriggerSubject and RetryDisabled are run ownership attributes kept by
+	// every later attempt.
+	TriggerSubject *ir.TriggerSubject
+	RetryDisabled  bool
+	// TargetNodes narrows the run's steps with nodes to the nodes it names.
+	TargetNodes []string
+	// BoundWorker is the worker node the run is bound to (BoundWorker), or
+	// empty.
+	BoundWorker string
 
 	AttemptOptions persis.DAGRunCreateAttemptOptions
 
@@ -76,7 +97,7 @@ func EnqueueRun(ctx context.Context, req QueueRequest) (*QueuedRun, error) {
 	if err := req.validate(); err != nil {
 		return nil, err
 	}
-	priority, err := req.queuePriority()
+	override, err := req.explicitPriority()
 	if err != nil {
 		return nil, err
 	}
@@ -120,6 +141,10 @@ func EnqueueRun(ctx context.Context, req QueueRequest) (*QueuedRun, error) {
 		return nil, err
 	}
 
+	priority := queue.PriorityOf(&status)
+	if override != nil {
+		priority = *override
+	}
 	if err := req.QueueStore.Enqueue(ctx, queueName, priority, dagRun); err != nil {
 		return nil, joinCloseAndEnqueue(
 			wrapCloseErr(writeResult.closeErr),
@@ -155,15 +180,21 @@ func (r QueueRequest) validate() error {
 	return nil
 }
 
-func (r QueueRequest) queuePriority() (queue.QueuePriority, error) {
+// explicitPriority returns the requested priority, or nil when the request
+// makes no choice and queue.PriorityOf decides.
+func (r QueueRequest) explicitPriority() (*queue.QueuePriority, error) {
+	var priority queue.QueuePriority
 	switch r.Priority {
-	case "", "low":
-		return queue.QueuePriorityLow, nil
+	case "":
+		return nil, nil
+	case "low":
+		priority = queue.QueuePriorityLow
 	case "high":
-		return queue.QueuePriorityHigh, nil
+		priority = queue.QueuePriorityHigh
 	default:
-		return queue.QueuePriorityLow, fmt.Errorf("invalid queue priority %q: use high or low", r.Priority)
+		return nil, fmt.Errorf("invalid queue priority %q: use high or low", r.Priority)
 	}
+	return &priority, nil
 }
 
 func (r QueueRequest) now() time.Time {
@@ -211,10 +242,17 @@ func queuedStatus(req QueueRequest, dagRun ir.DAGRunRef, attemptID, logFile, arc
 		ir.WithRuntimeProfile(req.ProfileName, "", nil),
 		ir.WithDAGDefinitionID(req.DefinitionID),
 		ir.WithNoReuse(req.NoReuse),
+		ir.WithEphemeral(req.AttemptOptions.Ephemeral),
+		ir.WithBackfillID(req.BackfillID),
+		ir.WithTriggerSubject(req.TriggerSubject),
+		ir.WithRetryDisabled(req.RetryDisabled),
+		ir.WithTargetNodes(req.TargetNodes),
+		ir.WithBoundWorker(req.BoundWorker),
 	}
 	if req.ScheduleTime != "" {
-		opts = append(opts, ir.WithScheduleTime(req.ScheduleTime))
+		opts = append(opts, ir.WithScheduleTime(req.ScheduleTime), ir.WithScheduleWindow(req.ScheduleWindow))
 	}
+	opts = append(opts, ir.WithDates(req.Dates), ir.WithDefaultSlot(req.DefaultSlot))
 
 	return ir.NewStatusBuilder(req.DAG).Create(req.DAGRunID, ir.Queued, 0, time.Time{}, opts...)
 }

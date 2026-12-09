@@ -26,7 +26,7 @@ func (c *Collection) ObserveQueueRecords(
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	dir, err := pathUnderRoot(c.dir, name, "queue name")
+	dir, err := pathUnderRoot(c.dir, name, name, "queue name")
 	if err != nil {
 		return nil, err
 	}

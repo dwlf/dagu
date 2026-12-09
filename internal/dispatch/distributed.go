@@ -43,6 +43,9 @@ type DispatchTaskClaim struct {
 	Labels       map[string]string
 	Owner        CoordinatorEndpoint
 	ClaimTimeout time.Duration
+	// ConnectionTokens is set when the worker asks for connection tokens,
+	// so it may claim a task that needs them.
+	ConnectionTokens bool
 }
 
 // ClaimedDispatchTask is a shared pending task that has been claimed by a
@@ -104,13 +107,36 @@ type DispatchTaskStore interface {
 	GetClaim(ctx context.Context, claimToken string) (*ClaimedDispatchTask, error)
 	ReleaseClaim(ctx context.Context, claimToken string) error
 	DeleteClaim(ctx context.Context, claimToken string) error
+	// MarkClaimLeasing marks the claim claimToken as having an acceptance
+	// that writes the attempt's lease, so the claim's expiry does not
+	// return its task to the queue meanwhile. It returns
+	// [ErrDispatchTaskNotFound] when the claim is gone.
+	MarkClaimLeasing(ctx context.Context, claimToken string) error
 	ListBundleDigests(ctx context.Context) ([]string, error)
 	CountOutstandingByQueue(ctx context.Context, queueName string, claimTimeout time.Duration) (int, error)
 	HasOutstandingAttempt(ctx context.Context, attemptKey string, claimTimeout time.Duration) (bool, error)
+	// HasOutstandingAttemptUncached is HasOutstandingAttempt read from the
+	// shared records, so it sees tasks other coordinators queued since the
+	// store last reconciled its cache.
+	HasOutstandingAttemptUncached(ctx context.Context, attemptKey string) (bool, error)
 	// ListExpiredHeld returns the pending tasks whose HoldUntil has passed at
 	// now. They are no longer claimable; the coordinator fails their runs and
 	// removes them with DeletePending.
 	ListExpiredHeld(ctx context.Context, now time.Time) ([]*DispatchTask, error)
+	// ListStalePending returns the pending tasks, held ones aside, enqueued
+	// before cutoff. They stay claimable; the coordinator removes, with
+	// DeletePending, the ones whose runs no longer await them.
+	ListStalePending(ctx context.Context, cutoff time.Time) ([]*DispatchTask, error)
+	// ListBoundPending returns the pending tasks bound to a worker node,
+	// held ones aside, enqueued before cutoff.
+	ListBoundPending(ctx context.Context, cutoff time.Time) ([]*DispatchTask, error)
+	// ExpirePending ends the wait of the pending task of an attempt, enqueued
+	// before cutoff, at now: the task becomes unclaimable and ListExpiredHeld
+	// returns it, with reason, which must not be empty, as its ExpiredReason.
+	// It reports false when no such task remains to expire, as when a worker
+	// claimed it first or it was requeued at or after cutoff, and is
+	// repeatable for a task already expired.
+	ExpirePending(ctx context.Context, attemptKey, reason string, cutoff, now time.Time) (bool, error)
 	// DeletePending removes the pending task of an attempt, if any. A task
 	// already claimed is left alone.
 	DeletePending(ctx context.Context, attemptKey string) error
@@ -122,6 +148,79 @@ type WorkerHeartbeatRecord struct {
 	Labels          map[string]string `json:"labels,omitempty"`
 	Stats           *WorkerStats      `json:"stats,omitempty"`
 	LastHeartbeatAt int64             `json:"lastHeartbeatAt"`
+	// Host names the machine the worker runs on; empty when unknown.
+	Host string `json:"host,omitempty"`
+	// Machine is the worker's latest machine sample; nil when the worker
+	// sends none.
+	Machine *MachineSample `json:"machine,omitempty"`
+	// Version is the Dagu version the worker runs; empty when it reports none.
+	Version string `json:"version,omitempty"`
+	// ConnectionTokens is set when the worker asks for connection tokens.
+	ConnectionTokens bool `json:"connectionTokens,omitempty"`
+	// Connection is how the heartbeat reached the coordinator; empty when
+	// a coordinator that predates it wrote the record.
+	Connection WorkerConnection `json:"connection,omitempty"`
+	// PlaintextReason is why a plaintext worker uses h2c.
+	PlaintextReason string `json:"plaintextReason,omitempty"`
+	// Environment is where the worker runs: host, container, or
+	// kubernetes. Empty when the worker reports none.
+	Environment string `json:"environment,omitempty"`
+	// CertificateID is the worker certificate the heartbeat arrived with,
+	// or empty for a worker on the peer token.
+	CertificateID string `json:"certificateId,omitempty"`
+	// InviteID is the invite that certificate names.
+	InviteID string `json:"inviteId,omitempty"`
+}
+
+// WorkerConnection is how a worker's heartbeat reaches the coordinator.
+type WorkerConnection string
+
+const (
+	// WorkerConnectionCertificate is TLS with a worker certificate.
+	WorkerConnectionCertificate WorkerConnection = "certificate"
+	// WorkerConnectionTLS is TLS without a worker certificate.
+	WorkerConnectionTLS WorkerConnection = "tls"
+	// WorkerConnectionPlaintext is h2c.
+	WorkerConnectionPlaintext WorkerConnection = "plaintext"
+)
+
+// MachineSample is a reading of the resources of the machine a worker runs
+// on, or of its container when the container has limits. A part whose
+// reading failed is nil.
+type MachineSample struct {
+	// CPUs counts the machine's logical CPUs, and CPULimit the CPUs the
+	// container may use, zero without a limit.
+	CPUs     int     `json:"cpus,omitempty"`
+	CPULimit float64 `json:"cpuLimit,omitempty"`
+	// CPUPercent is how busy the CPUs were over the last minute, from 0 to
+	// 100 of CPULimit when there is one, and CPUPeakPercent the highest
+	// sample in that minute.
+	CPUPercent     *float64      `json:"cpuPercent,omitempty"`
+	CPUPeakPercent *float64      `json:"cpuPeakPercent,omitempty"`
+	Memory         *MachineUsage `json:"memory,omitempty"`
+	// Disk is the disk that holds the data directory, and LogDisk the one
+	// that holds the log directory when that is another disk.
+	Disk    *MachineUsage `json:"disk,omitempty"`
+	LogDisk *MachineUsage `json:"logDisk,omitempty"`
+	Load    *MachineLoad  `json:"load,omitempty"`
+}
+
+// MachineUsage is how much of a memory or a disk is in use.
+type MachineUsage struct {
+	UsedPercent float64 `json:"usedPercent"`
+	UsedBytes   uint64  `json:"usedBytes"`
+	TotalBytes  uint64  `json:"totalBytes"`
+	// Limited is set for the memory of a container with a memory limit.
+	Limited bool `json:"limited,omitempty"`
+	// InodesUsedPercent is nil where the filesystem does not say.
+	InodesUsedPercent *float64 `json:"inodesUsedPercent,omitempty"`
+}
+
+// MachineLoad is the system load averaged over 1, 5, and 15 minutes.
+type MachineLoad struct {
+	Load1  float64 `json:"load1"`
+	Load5  float64 `json:"load5"`
+	Load15 float64 `json:"load15"`
 }
 
 // WorkerStats describes worker poller capacity and running distributed tasks.
@@ -165,12 +264,7 @@ func WorkerHeartbeatMatches(record WorkerHeartbeatRecord, selector map[string]st
 	if targetWorkerID != "" && record.WorkerID != targetWorkerID {
 		return false
 	}
-	for key, value := range selector {
-		if record.Labels[key] != value {
-			return false
-		}
-	}
-	return true
+	return ir.MatchWorkerSelector(record.Labels, selector)
 }
 
 // WorkerHeartbeatStore persists shared worker presence across coordinators.
@@ -193,8 +287,15 @@ type DAGRunLease struct {
 	Owner                 CoordinatorEndpoint `json:"owner"`
 	ClaimToken            string              `json:"claimToken,omitempty"`
 	WorkspaceBundleDigest string              `json:"workspaceBundleDigest,omitempty"`
-	ClaimedAt             int64               `json:"claimedAt"`
-	LastHeartbeatAt       int64               `json:"lastHeartbeatAt"`
+	// CertificateID is the worker certificate the claim was accepted with,
+	// or empty for a worker on the peer token or a lease that a
+	// coordinator predating it wrote.
+	CertificateID string `json:"certificateId,omitempty"`
+	// StopRequested is set once a removal with stop asked the attempt to
+	// stop.
+	StopRequested   bool  `json:"stopRequested,omitempty"`
+	ClaimedAt       int64 `json:"claimedAt"`
+	LastHeartbeatAt int64 `json:"lastHeartbeatAt"`
 }
 
 // MatchesClaim reports whether the lease identifies the worker claim.
@@ -227,6 +328,11 @@ type DAGRunLeaseStore interface {
 	Get(ctx context.Context, attemptKey string) (*DAGRunLease, error)
 	ListByQueue(ctx context.Context, queueName string) ([]DAGRunLease, error)
 	ListAll(ctx context.Context) ([]DAGRunLease, error)
+	// RequestStop marks the lease of attemptKey as asked to stop when, as
+	// the mark is written, it names the worker certificate certificateID,
+	// and reports whether it did. A lease that names another certificate
+	// or none, or that is gone, stays as it is.
+	RequestStop(ctx context.Context, attemptKey, certificateID string) (bool, error)
 }
 
 // ActiveDistributedRun is the durable active-set record for a remote attempt.

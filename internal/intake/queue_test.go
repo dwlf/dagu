@@ -42,17 +42,43 @@ func TestEnqueueRunWritesQueuedStatusBeforeQueuePublish(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, queued)
 	assert.True(t, f.queueStore.enqueued)
-	assert.Equal(t, queue.QueuePriorityLow, f.queueStore.priority)
+	assert.Equal(t, queue.QueuePriorityHigh, f.queueStore.priority)
 	require.NotNil(t, f.attempt.status)
 	assert.Equal(t, ir.Queued, f.attempt.status.Status)
 	assert.Equal(t, "attempt-1", f.attempt.status.AttemptID)
-	assert.Equal(t, "2026-05-19T01:02:03Z", f.attempt.status.QueuedAt)
+	assert.Equal(t, "2026-05-19T01:02:03.000Z", f.attempt.status.QueuedAt)
 	assert.Equal(t, ir.TriggerTypeManual, f.attempt.status.TriggerType)
 	assert.Equal(t, "alice", f.attempt.status.TriggerActor)
 	assert.Equal(t, "prod", f.attempt.status.ProfileName)
 	assert.Equal(t, "ops/daily", f.attempt.status.DefinitionID)
 	assert.Equal(t, f.attempt.status.Log, queued.LogFile)
 	assert.Equal(t, f.attempt.status.ArchiveDir, queued.ArtifactDir)
+}
+
+// A backfill run records its backfill and waits behind every other run of
+// its queue.
+func TestEnqueueRunQueuesBackfillRunLow(t *testing.T) {
+	t.Parallel()
+
+	f := newQueueFixture(t)
+
+	_, err := EnqueueRun(f.ctx, QueueRequest{
+		DAGRunRepository: f.dagRunRepository,
+		QueueStore:       f.queueStore,
+		DAG:              f.dag,
+		DAGRunID:         "run-1",
+		LogBaseDir:       f.logDir,
+		ArtifactBaseDir:  f.artifactDir,
+		TriggerType:      ir.TriggerTypeBackfill,
+		BackfillID:       "bf123456",
+		Now:              fixedQueueNow,
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, queue.QueuePriorityLow, f.queueStore.priority)
+	require.NotNil(t, f.attempt.status)
+	assert.Equal(t, ir.TriggerTypeBackfill, f.attempt.status.TriggerType)
+	assert.Equal(t, "bf123456", f.attempt.status.BackfillID)
 }
 
 func TestEnqueueRunRollsBackCreatedAttemptWhenQueuePublishFails(t *testing.T) {
@@ -101,18 +127,21 @@ func TestEnqueueRunCanProceedWhenAttemptCloseFails(t *testing.T) {
 	assert.ErrorIs(t, queued.StatusCloseErr, f.attempt.closeErr)
 }
 
-// An omitted priority must stay low: the queue enum's zero value is high.
+// An explicit priority overrides queue.PriorityOf; an omitted one follows it.
 func TestEnqueueRunPriority(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, priority string
+		backfillID     string
 		want           queue.QueuePriority
 		invalid        bool
 	}{
-		{"omitted", "", queue.QueuePriorityLow, false},
-		{"low", "low", queue.QueuePriorityLow, false},
-		{"high", "high", queue.QueuePriorityHigh, false},
-		{"unknown", "urgent", queue.QueuePriorityLow, true},
+		{"omitted", "", "", queue.QueuePriorityHigh, false},
+		{"low", "low", "", queue.QueuePriorityLow, false},
+		{"high", "high", "", queue.QueuePriorityHigh, false},
+		{"backfill omitted", "", "bf-1", queue.QueuePriorityLow, false},
+		{"backfill high", "high", "bf-1", queue.QueuePriorityHigh, false},
+		{"unknown", "urgent", "", queue.QueuePriorityLow, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -123,6 +152,7 @@ func TestEnqueueRunPriority(t *testing.T) {
 				DAG:              f.dag,
 				DAGRunID:         "priority-run",
 				Priority:         tc.priority,
+				BackfillID:       tc.backfillID,
 				LogBaseDir:       f.logDir,
 				ArtifactBaseDir:  f.artifactDir,
 			})

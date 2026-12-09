@@ -115,10 +115,33 @@ type SetupRequiredChecker interface {
 	IsSetupRequired(ctx context.Context) bool
 }
 
-// UpdateChecker provides dynamic update availability for template rendering.
+// UpdateChecker provides dynamic update status for template rendering.
 // Called on every HTML page render so the banner reflects the latest cached check.
 type UpdateChecker interface {
-	GetUpdateInfo() (updateAvailable bool, latestVersion string)
+	UpdateStatus() UpdateStatus
+}
+
+// UpdateStatus describes how the running server relates to the latest release.
+type UpdateStatus struct {
+	UpdateAvailable bool
+	LatestVersion   string
+	// UpgradeCommand updates this installation; empty when no single command applies.
+	UpgradeCommand string
+	// InstallMethod names how Dagu was installed, such as "binary" or "container".
+	InstallMethod string
+	// RestartRequired reports that a different binary was installed since the server started.
+	RestartRequired bool
+	// RestartCommand restarts the installer-managed service; empty when none is found.
+	RestartCommand string
+	// RestartStopsRuns reports that restarting the installer-managed service
+	// also ends runs in progress.
+	RestartStopsRuns bool
+	// RestartCanKeepRuns reports that the service can be reconfigured so a
+	// restart leaves runs in progress running.
+	RestartCanKeepRuns bool
+	// WebUpgradeAvailable reports that an administrator can install the
+	// available update from the web UI.
+	WebUpgradeAvailable bool
 }
 
 type funcsConfig struct {
@@ -139,6 +162,7 @@ type funcsConfig struct {
 	ProxyButtonLabel      string
 	TerminalEnabled       bool
 	GitSyncEnabled        bool
+	ConnectionsEnabled    bool
 	WorkspaceStore        workspacepkg.Store
 
 	SetupRequiredChecker SetupRequiredChecker
@@ -231,6 +255,9 @@ func defaultFunctions(cfg *funcsConfig) template.FuncMap {
 		},
 		"terminalEnabled": func() string { return boolStr(cfg.TerminalEnabled) },
 		"gitSyncEnabled":  func() string { return boolStr(cfg.GitSyncEnabled) },
+		"connectionsEnabled": func() string {
+			return boolStr(cfg.ConnectionsEnabled)
+		},
 
 		"setupRequired": func() string {
 			if cfg.SetupRequiredChecker == nil {
@@ -238,19 +265,11 @@ func defaultFunctions(cfg *funcsConfig) template.FuncMap {
 			}
 			return boolStr(cfg.SetupRequiredChecker.IsSetupRequired(context.Background()))
 		},
-		"updateAvailable": func() string {
+		"updateStatus": func() UpdateStatus {
 			if cfg.UpdateChecker == nil {
-				return "false"
+				return UpdateStatus{}
 			}
-			available, _ := cfg.UpdateChecker.GetUpdateInfo()
-			return boolStr(available)
-		},
-		"latestVersion": func() string {
-			if cfg.UpdateChecker == nil {
-				return ""
-			}
-			_, version := cfg.UpdateChecker.GetUpdateInfo()
-			return version
+			return cfg.UpdateChecker.UpdateStatus()
 		},
 
 		// License functions

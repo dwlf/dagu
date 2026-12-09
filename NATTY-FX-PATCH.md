@@ -1,19 +1,21 @@
 # natty-fx patch
 
-This fork exists to carry five small patches against upstream dagu, for the
+This fork exists to carry small patches against upstream dagu, for the
 single instance that serves `git land-approve` in `~/p/natty-fx`: the Cockpit
 column order and labels, closing the live-update stream in hidden tabs,
-showing each run's product in the runs table, stopping a waiting run without
-running it, and letting an enqueue request choose high or low queue priority.
-Everything else tracks upstream unchanged.
+showing each run's product in the runs table, and letting an enqueue request
+choose high or low queue priority (patches 1, 2, 3 and 5). Patch 4, stopping
+a waiting run without running it, is now upstream and dropped. Patches 6 and 7
+are read-only evidence endpoints. Everything else tracks upstream unchanged.
 
-Upstream base: **v2.21.0**, exact commit
-`073ffa9a23e31c1c1cb3b8dd26b70ea0e334ed60`. Upgrade candidate branch:
-**`feat/dagu-v2.21.0-nfx`**. Both patches remain necessary: upstream has neither
-these Cockpit labels/order nor visibility handling in `SSEManager`.
+Upstream base: **v2.28.1**, exact commit
+`434adf57055cc85988bade49d53356cb61731171`, merged into the fork's `main`
+(`79c8bfaa0`) on candidate branch **`feat/vhi5-dagu-v2.28.1`**. Upstream has
+neither the Cockpit labels/order nor visibility handling in `SSEManager`, so
+patches 1 and 2 remain necessary.
 
-Patched builds identify themselves with **v2.21.0-nfx1**. Pass
-`BUILD_VERSION=v2.21.0-nfx1` to `make bin`; its existing linker setting embeds
+Patched builds identify themselves with **v2.28.1-nfx1**. Pass
+`BUILD_VERSION=v2.28.1-nfx1` to `make bin`; its existing linker setting embeds
 that value. This candidate does not rewrite existing tags or the fork's
 `main` branch, which carries the fork lineage (formerly `natty-fx`). The
 default Makefile value still comes from `git describe`.
@@ -79,40 +81,19 @@ whenever a listed run has either. No API or backend change.
 It is local to this workflow's labels. Drop it if upstream renders run
 labels in the table. Tracked as DAGU-xz79.
 
-## Patch 4: stop a waiting run without running it
+## Patch 4: stop a waiting run without running it (dropped)
 
-A backend carry of upstream `0737943d4` ("Stop waiting DAG runs without
-running them", #3939, first released in v2.27.0). A run waiting on a
-`human.task` has no process, so on v2.21.0 `dagu stop --run-id` only wrote
-`CANCEL_REQUESTED`, which nothing reads, and reported success; the run stayed
-waiting, and a later completion still ran the steps after the task. The HTTP
-stop answered `not_running`. A withdrawn `git land-approve` request therefore
-stayed approvable.
-
-Now both stop paths end a waiting root run `aborted` through a compare-and-swap
-on its latest attempt: its waiting steps become `aborted`, no later step runs,
-and completion or push-back is refused because the run is no longer waiting.
-Nothing is recorded as completed and the attempt history is kept. Stopping a
-waiting sub-run is refused (400); a run that leaves its checkpoint mid-stop
-returns 409 unchanged. An explicit `dagu retry` still reopens the tasks, as
-upstream specifies.
-
-Files: `internal/dagrun/waiting_abort.go`,
+Upstream `0737943d4` ("Stop waiting DAG runs without running them", #3939)
+is in v2.28.1 (first released in v2.27.0), and this fork's patch was a carry
+of it: after the v2.28.1 merge, `internal/dagrun/waiting_abort.go`,
 `internal/persis/dagrun_repository_abort.go`, `internal/runtime/manager.go`,
-`internal/service/frontend/api/v1/dagruns.go`, `internal/cmd/stop.go` and
-`specs/031-human-task.md`, with upstream's regression tests plus one of the
-fork's own, `TestTerminateDAGRunAuditsWaitingStop`, which checks the stop's
-`dag_terminate` audit entry (`terminate_mode: waiting_stop`) and that no task
-completion is recorded. Audit entries need a license with the audit feature,
-so an unlicensed instance stops the run without writing one. Upstream's UI
-stop buttons and the OpenAPI description text are not carried. Regressions:
-`TestAbortWaitingRun*` (`internal/persis`), `TestTerminateDAGRun*Waiting*`
-(`internal/service/frontend/api/v1`), `TestManager/Stop*Waiting*`
-(`internal/runtime`) and conformance `TestStopEndsWaitingRunAborted`
-(`conformance/spec031_human_task`).
-
-Drop it at the rebase onto v2.27.0 or later, which contains `0737943d4`.
-Tracked as DAGU-6lws.
+`internal/cmd/stop.go` and `specs/031-human-task.md` are identical to
+upstream, and upstream ships the regressions (`TestAbortWaitingRun*`,
+`TestManager/Stop*Waiting*`, conformance `TestStopEndsWaitingRunAborted`).
+Only the fork's own `TestTerminateDAGRunAuditsWaitingStop`
+(`internal/service/frontend/api/v1/dagruns_test.go`) is kept, which checks the
+stop's `dag_terminate` audit entry (`terminate_mode: waiting_stop`). Tracked
+as DAGU-6lws.
 
 ## Patch 5: request-level enqueue priority
 
@@ -124,18 +105,20 @@ every enqueue path hard-coded low and nothing exposed the choice.
 Contract:
 
 - `POST /api/v1/dags/{fileName}/enqueue` and `POST /api/v1/dag-runs/enqueue`
-  accept optional `"priority": "high" | "low"`. Omitted means low. Any other
+  accept optional `"priority": "high" | "low"`. Omitted follows upstream
+  `queue.PriorityOf` (backfill runs low, every other run high). Any other
   supplied value (empty string, `null`, a number, boolean or array) is HTTP
   400 before a run attempt or queue item exists.
-- `dagu enqueue --priority high|low`, local and remote contexts; default
-  `low`. An explicit empty or unknown value fails with
+- `dagu enqueue --priority high|low`, local and remote contexts; omitted
+  follows `queue.PriorityOf` and sends no `priority` in the remote request. An explicit empty or unknown value fails with
   `use --priority high or --priority low` before anything is persisted. The
   remote request sends the choice beside `queue`, `labels` and
   `workerSelector`.
-- Every caller that makes no choice stays low: scheduler, webhook and
-  sub-DAG enqueues through `internal/intake`, enqueue retry
+- Every caller that makes no choice follows `queue.PriorityOf`: scheduler,
+  webhook and sub-DAG enqueues through `internal/intake`, enqueue retry
   (`internal/queue/enqueue_retry.go`), reschedule, and seeded runs
-  (`internal/service/frontend/api/v1/seeded_run.go`).
+  (`internal/service/frontend/api/v1/seeded_run.go`). Only `intake.EnqueueRun`
+  reads a request choice; the other two sites are upstream's code unchanged.
 
 Ordering limits: priority only orders waiting items inside one queue. It
 does not interrupt running work, touch other queues, change capacity, age
@@ -149,9 +132,10 @@ supplied `null`), regenerated into `api/v1/api.gen.go` and
 `UnmarshalJSON` rejects invalid supplied values even though strict OpenAPI
 validation is off by default. The handlers pass the value through
 `launcher.EnqueueOptions.Priority` as `--priority` to the enqueue subprocess,
-which hands it to `intake.QueueRequest.Priority`. That field is a string on
-purpose: `queue.QueuePriorityHigh` is the enum's zero value, so a zero-valued
-enum field would turn every caller that omits it into high.
+which hands it to `intake.QueueRequest.Priority`. `intake.EnqueueRun` enqueues
+with the request's value when set and `queue.PriorityOf` otherwise. That field
+is a string on purpose: `queue.QueuePriorityHigh` is the enum's zero value, so
+a zero-valued enum field could not mean "no choice".
 
 Preservation checks — each fails if forwarding is removed or a default
 flips to high:
@@ -159,33 +143,31 @@ flips to high:
 ```sh
 go test -p 2 ./internal/intake -run 'TestEnqueueRun'
 go test -p 2 ./internal/cmd -run 'TestEnqueueCommandPriority|TestRemoteEnqueuePriority'
-go test -p 2 ./internal/queue -run 'TestEnqueueRetry'
 go test -p 2 ./internal/service/frontend/api/v1 \
-  -run '^(TestEnqueuePriority|TestLaunchSeededDAGRunQueuesLow)$'
+  -run '^TestEnqueuePriority$'
 DAGU_BIN=$PWD/.local/bin/dagu go test ./conformance/cli -run 'TestEnqueue.*Priority'
 ```
 
-Written on `main` at the commit this patch lands on (v2.21.0 base) and verified there only; no later rebase is claimed to work.
+Re-based on upstream `queue.PriorityOf` (`c6fc44dae`, v2.27.0) in the v2.28.1 candidate. Verified there only.
 
-**Unresolved conflict for the next upgrade.** Upstream v2.27.0
-(`c6fc44dae`, "Mark backfill runs and keep the mark on retries") adds
-`queue.PriorityOf(status)`, which makes backfill runs low and *every other
-run high*. It replaces the hard-coded low at three sites, all of which this
-patch also touches or relies on:
+Upstream v2.27.0 (`c6fc44dae`, "Mark backfill runs and keep the mark on
+retries") added `queue.PriorityOf(status)`: backfill runs low, every other run
+high. It replaced the hard-coded low at `internal/intake/queue.go`,
+`internal/queue/enqueue_retry.go` and `.../api/v1/seeded_run.go`. This patch is
+re-based on it: an explicit request choice overrides it, an omitted choice
+follows it, so the old "omitted means low" is gone. `iw-dagu-land` always sends
+an explicit priority, so board lands keep P0 high and P1-P4 low. Drop the
+patch if upstream gains a request-level priority.
 
-- `internal/intake/queue.go`: `intake.EnqueueRun`, where this patch reads
-  the request's priority;
-- `internal/queue/enqueue_retry.go:146`: enqueue retry, which here stays low;
-- `internal/service/frontend/api/v1/seeded_run.go:71`: seeded runs, which
-  here stay low.
+## Patches 6 and 7: read-only run and queue evidence
 
-Upstream's default is therefore the reverse of this patch's "omitted means
-low". The rebase must decide how the explicit request choice and upstream's
-backfill rule combine at each of the three sites (and whether an omitted
-choice keeps meaning low here); a mechanical merge will either drop the
-request choice or make every ordinary run high. Not resolved and not
-verified by this patch. Drop the patch if upstream gains a request-level
-priority.
+Carried from fork `main` (DAGU-jr3a, DAGU-kkhk); not part of the original five.
+Patch 6 adds `GET /api/v1/dag-runs/{name}/{dagRunId}/stored-snapshot` and
+`GET /api/v1/queues/{name}/membership` (`internal/service/frontend/api/v1/stored_observation.go`,
+`internal/persis/file/dagrun/stored_snapshot.go`, `internal/persis/file/queue_observation.go`).
+Patch 7 adds `requireCoverage=true` to the exact run listing
+(`internal/persis/file/dagrun/covered_listing.go`). Both are documented in
+`README.md` and add no write path.
 
 ## Why patch 1 is a patch and not configuration
 
@@ -249,11 +231,11 @@ table can be overridden at runtime.
 ## Rebuilding after an upstream bump
 
 Prepare each upgrade on an isolated non-main branch based on the exact release.
-Carry the two behavior files, their regression tests and this guide; inspect
+Carry each patch, its regression tests and this guide; inspect
 upstream first and remove a patch only when its equivalent exists there.
 Never rewrite shared branches or existing tags.
 
-The v2.21.0 release declares **Go 1.27.2** in `go.mod` and
+The v2.28.1 release declares **Go 1.27.4** in `go.mod` and
 **pnpm 10.13.1** (including its integrity pin) in `ui/package.json`.
 Use those versions so the lockfile and Go dependencies keep their declared
 build environment. The following commands prepare this candidate's embedded
@@ -263,7 +245,7 @@ UI and distinctly marked binary:
 (cd ui && npx --yes pnpm@10.13.1 install --frozen-lockfile --ignore-scripts)
 (cd ui && npx --yes pnpm@10.13.1 build)
 make cp-assets
-GOTOOLCHAIN=go1.27.2 make bin BUILD_VERSION=v2.21.0-nfx1
+GOTOOLCHAIN=go1.27.4 make bin BUILD_VERSION=v2.28.1-nfx1
 ```
 
 Run the focused regressions against unpatched release behavior first, then
