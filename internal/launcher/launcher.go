@@ -462,7 +462,7 @@ type EnqueueOptions struct {
 	Quiet        bool   // Whether to run in quiet mode
 	DAGRunID     string // ID for the dag-run
 	Queue        string // Queue name to enqueue to
-	Priority     string // Queue priority, high or low; empty uses the enqueue default (low)
+	Priority     string // Queue priority, high or low; empty follows queue.PriorityOf (backfill low, other runs high)
 	NameOverride string // Optional DAG name override
 	TriggerType  string // How this DAG run was initiated (scheduler, manual, webhook, subdag)
 	TriggerActor string // Attributable actor that initiated the DAG run

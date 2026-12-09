@@ -15,8 +15,11 @@ neither the Cockpit labels/order nor visibility handling in `SSEManager`, so
 patches 1 and 2 remain necessary.
 
 Patched builds identify themselves with **v2.28.1-nfx1**. Pass
-`BUILD_VERSION=v2.28.1-nfx1` to `make bin`; its existing linker setting embeds
-that value. This candidate does not rewrite existing tags or the fork's
+the version as a make argument, `make bin BUILD_VERSION=v2.28.1-nfx1-$(git rev-parse --short=9 HEAD)`,
+so the binary reports the marker and the commit it was built from. An
+environment variable does not work: the Makefile assigns `BUILD_VERSION`
+itself, so only the argument form overrides it. The linker setting embeds that
+value. This candidate does not rewrite existing tags or the fork's
 `main` branch, which carries the fork lineage (formerly `natty-fx`). The
 default Makefile value still comes from `git describe`.
 
@@ -71,7 +74,7 @@ visibility") fails if the behaviour goes missing.
 ## Patch 3: product and issue in the runs table
 
 Two files: `ui/src/features/dag-runs/components/dag-run-list/DAGRunTable.tsx`
-and `ui/src/i18n/staticMessages.ts` (one `Product` entry per locale). One
+and `ui/src/i18n/locales/*.ts` (one `Product` entry in each of the five locales). One
 shared service runs lands for several products, and the runs table showed
 no product. Board-land runs already carry `workspace=` and `issue=` labels,
 and the API returns `workspace` and `labels` on each run summary; the table
@@ -149,6 +152,10 @@ DAGU_BIN=$PWD/.local/bin/dagu go test ./conformance/cli -run 'TestEnqueue.*Prior
 ```
 
 Re-based on upstream `queue.PriorityOf` (`c6fc44dae`, v2.27.0) in the v2.28.1 candidate. Verified there only.
+
+Retries, reschedules and seeded runs re-enqueue with `PriorityOf`, so an explicit
+low is not kept on retry (the board-land DAG sets `retry_policy` limit 0, so board
+lands do not auto-retry).
 
 Upstream v2.27.0 (`c6fc44dae`, "Mark backfill runs and keep the mark on
 retries") added `queue.PriorityOf(status)`: backfill runs low, every other run
@@ -245,7 +252,7 @@ UI and distinctly marked binary:
 (cd ui && npx --yes pnpm@10.13.1 install --frozen-lockfile --ignore-scripts)
 (cd ui && npx --yes pnpm@10.13.1 build)
 make cp-assets
-GOTOOLCHAIN=go1.27.4 make bin BUILD_VERSION=v2.28.1-nfx1
+GOTOOLCHAIN=go1.27.4 make bin BUILD_VERSION=v2.28.1-nfx1-$(git rev-parse --short=9 HEAD)
 ```
 
 Run the focused regressions against unpatched release behavior first, then
@@ -291,7 +298,7 @@ build in front of the operator:
 ```sh
 cp .local/bin/dagu ~/.local/bin/dagu-nfx.new
 mv ~/.local/bin/dagu-nfx.new ~/.local/bin/dagu-nfx
-launchctl kickstart -k gui/$(id -u)/us.dwlf.git-land-approve
+launchctl kickstart -k gui/$(id -u)/us.dwlf.land-service
 ```
 
 Write-then-rename rather than `cp` straight onto the target: the service
