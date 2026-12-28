@@ -5,11 +5,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	_ "time/tzdata" // Resolve named time zones on hosts without zoneinfo, such as Windows
 
 	"github.com/dagucloud/dagu/v2/internal/cmd"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
+	"github.com/dagucloud/dagu/v2/internal/cmn/sock"
 	"github.com/spf13/cobra"
 
 	_ "github.com/dagucloud/dagu/v2/internal/runtime/builtin" // Register built-in executors
@@ -34,6 +36,10 @@ type exitStatusError interface {
 }
 
 func main() {
+	if err := sock.ConfigurePrivateDir(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	if err := rootCmd.Execute(); err != nil {
 		if exit, ok := errors.AsType[exitStatusError](err); ok {
 			os.Exit(exit.ExitStatus())

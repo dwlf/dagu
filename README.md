@@ -967,6 +967,7 @@ Proxy authentication (`auth.proxy`) accepts identity headers only from
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DAGU_HOME` | - | Overrides all path defaults |
+| `DAGU_SOCKET_DIR` | `/tmp` on macOS | Opt-in private DAG-run control socket directory on macOS |
 | `DAGU_DAGS_DIR` | `~/.config/dagu/dags` | DAG definitions directory |
 | `DAGU_DAG_DISCOVERY_RECURSIVE` | `false` | Discover DAGs in subdirectories |
 | `DAGU_DAG_DISCOVERY_SYMLINKS` | `false` | Include recursive file symlinks and allow external targets |
@@ -978,6 +979,18 @@ Proxy authentication (`auth.proxy`) accepts identity headers only from
 | `DAGU_DAG_STATE_DIR` | `{DAGU_DATA_DIR}/dag-state` | Persistent DAG state files |
 | `DAGU_DAG_RUN_WORK_DIR` | `{DAGU_DATA_DIR}/dag-run-work` | Per-run working directories |
 | `DAGU_BASE_CONFIG` | - | Shared base configuration applied to all DAGs |
+
+To isolate a disposable macOS instance, set `DAGU_SOCKET_DIR` to a dedicated
+directory for its service, runners, `dagu status` and `dagu stop` commands.
+Use a separate directory for each instance alongside its own `DAGU_HOME`.
+The directory must already exist, be owned by the effective user, have mode
+`0700` and have no extended ACL. Use an absolute physical path of at most
+52 bytes on a local volume that enforces ownership. Ancestors must be owned
+by root or the effective user, and any ancestor writable by group or others
+must have the sticky bit. A trusted ancestor may have a single unflagged
+delete-denying ACL entry. Keep the directory and its ancestors in place with these
+permissions until the instance and its runs exit. The selected directory
+also applies to legacy DAG-run socket names.
 
 Suspend flags default to `paths.data_dir/suspend`. Explicit
 `paths.suspend_flags_dir` settings, including environment variables and legacy

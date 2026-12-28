@@ -23,6 +23,23 @@ const (
 	suffix              = ".sock"
 )
 
+// privateDir is configured once at CLI startup, before any address is used.
+var privateDir string
+
+// ConfigurePrivateDir sets the socket root for this CLI process. An empty
+// DAGU_SOCKET_DIR leaves the platform default in effect.
+func ConfigurePrivateDir() error {
+	root := os.Getenv("DAGU_SOCKET_DIR")
+	if root == "" {
+		return nil
+	}
+	if err := validatePrivateDir(root); err != nil {
+		return fmt.Errorf("DAGU_SOCKET_DIR %q: %w", root, err)
+	}
+	privateDir = root
+	return nil
+}
+
 // Addr returns the local socket address for an identity and run ID of the
 // install whose data lives in dataDir. Two installs on one host never share
 // an address, even for the same identity and run ID.
@@ -78,6 +95,9 @@ func dataDirKey(dataDir string) string {
 }
 
 func socketDir() string {
+	if privateDir != "" {
+		return privateDir
+	}
 	if runtime.GOOS == "windows" {
 		return os.TempDir()
 	}
